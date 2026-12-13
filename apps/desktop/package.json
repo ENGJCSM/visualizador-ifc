@@ -8,10 +8,53 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "tsc -p tsconfig.json && electron .",
+    "dist:win": "pnpm --filter @vifc/web build && tsc -p tsconfig.json && electron-builder --win portable --x64",
+    "dist:linux": "pnpm --filter @vifc/web build && tsc -p tsconfig.json && electron-builder --linux dir",
     "test": "echo \"(sem testes de unidade no desktop ainda)\""
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "electron": "45.7.0"
+    "electron": "45.7.0",
+    "electron-builder": "^26.0.0"
+  },
+  "description": "Visualizador IFC (BIM) para desktop",
+  "author": "Eng. João Cândido",
+  "build": {
+    "appId": "br.eng.visualizadorifc",
+    "productName": "Visualizador IFC",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../web/dist",
+        "to": "web"
+      }
+    ],
+    "asar": true,
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "VisualizadorIFC-${version}-portatil.exe"
+    },
+    "linux": {
+      "target": [
+        "dir"
+      ]
+    }
   }
 }

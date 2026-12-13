@@ -47,7 +47,17 @@ pnpm test         # testes de unidade
 pnpm typecheck    # verificação de tipos
 pnpm build        # build de produção (apps/web/dist)
 pnpm desktop      # build web + abre o app desktop
+pnpm --filter @vifc/desktop dist:win   # gera o .exe portátil para Windows
 ```
+
+### Executável para Windows
+
+`dist:win` gera `apps/desktop/release/VisualizadorIFC-<versão>-portatil.exe`: um arquivo único,
+sem instalação e sem dependências (o Chromium e o motor de visualização vão dentro). Basta copiar
+para a área de trabalho e dar duplo clique. Pode ser gerado a partir do Linux.
+
+Como o executável ainda não tem assinatura digital (certificado pago), o Windows SmartScreen pode
+avisar na primeira execução: clique em **Mais informações → Executar assim mesmo**.
 
 ## Pilha e licenças
 
