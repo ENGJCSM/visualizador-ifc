@@ -11,7 +11,8 @@ import { dirname, join, normalize, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const webDist = normalize(join(here, "..", "..", "web", "dist"));
+// Empacotado: o build web vai em resources/web. Em desenvolvimento: apps/web/dist.
+const webDist = app.isPackaged ? normalize(join(process.resourcesPath, "web")) : normalize(join(here, "..", "..", "web", "dist"));
 
 protocol.registerSchemesAsPrivileged([
   { scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
@@ -23,6 +24,7 @@ function createWindow(): void {
     height: 900,
     title: "Visualizador IFC",
     backgroundColor: "#15191e",
+    autoHideMenuBar: true,
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
   const devUrl = process.env.VIFC_DEV_URL; // ex.: http://localhost:5173 durante o desenvolvimento
