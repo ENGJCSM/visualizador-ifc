@@ -2,7 +2,6 @@ import type { SpatialNode } from "@vifc/viewer-core";
 import { useState } from "react";
 
 interface Props {
-  title: string;
   roots: SpatialNode[];
   selectedId: number | null;
   onSelect: (localId: number) => void;
@@ -10,7 +9,7 @@ interface Props {
 
 const label = (c: string | null) => (c ? c.replace(/^IFC/, "") : "—");
 
-function Node({ node, depth, selectedId, onSelect }: { node: SpatialNode; depth: number } & Omit<Props, "title" | "roots">) {
+function Node({ node, depth, selectedId, onSelect }: { node: SpatialNode; depth: number } & Omit<Props, "roots">) {
   const [open, setOpen] = useState(depth < 3);
   const hasChildren = node.children.length > 0;
   const selected = node.localId !== null && node.localId === selectedId;
@@ -37,10 +36,9 @@ function Node({ node, depth, selectedId, onSelect }: { node: SpatialNode; depth:
   );
 }
 
-export function SpatialTree({ title, roots, selectedId, onSelect }: Props) {
+export function SpatialTree({ roots, selectedId, onSelect }: Props) {
   return (
     <div className="tree">
-      <h3>{title}</h3>
       <ul>
         {roots.map((r, i) => (
           <Node key={r.localId ?? i} node={r} depth={0} selectedId={selectedId} onSelect={onSelect} />

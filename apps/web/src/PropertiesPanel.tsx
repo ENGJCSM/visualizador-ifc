@@ -1,13 +1,13 @@
+import { fmtValue as fmt } from "./format";
 import type { ElementProperties } from "@vifc/viewer-core";
 
-const fmt = (v: unknown): string => {
-  if (v === null || v === undefined) return "—";
-  if (typeof v === "boolean") return v ? "Sim" : "Não";
-  if (typeof v === "number") return Number.isInteger(v) ? String(v) : v.toLocaleString("pt-BR", { maximumFractionDigits: 4 });
-  return String(v);
-};
+interface Props {
+  props: ElementProperties | null;
+  onExport?: () => void;
+  onIsolate?: () => void;
+}
 
-export function PropertiesPanel({ props }: { props: ElementProperties | null }) {
+export function PropertiesPanel({ props, onExport, onIsolate }: Props) {
   if (!props) return <p className="muted">Dê um duplo clique em um elemento do modelo.</p>;
   return (
     <div className="props">
@@ -18,6 +18,18 @@ export function PropertiesPanel({ props }: { props: ElementProperties | null }) 
           {props.category} · {props.guid}
         </small>
       </p>
+      <div className="actions">
+        {onIsolate && (
+          <button className="link" onClick={onIsolate} title="Mostra só este elemento">
+            Isolar
+          </button>
+        )}
+        {onExport && (
+          <button className="link" onClick={onExport}>
+            Exportar para Excel (CSV)
+          </button>
+        )}
+      </div>
       {props.groups.map((g) => (
         <details key={g.name} open={g.kind !== "attributes"}>
           <summary>

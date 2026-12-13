@@ -5,7 +5,7 @@ com foco em **cortes, medições, propriedades BIM e detecção de conflitos**.
 
 > Proposta de arquitetura e plano de MVP: ver [docs/arquitetura.md](docs/arquitetura.md).
 
-## Estado atual (Fase F0, fundação)
+## Estado atual (Fases F0 e F1)
 
 - Abre arquivos `.ifc` localmente (nada é enviado a servidores), por botão ou arrastando o arquivo.
 - Navegação 3D (órbita, zoom, deslocamento) e grade de referência.
@@ -14,9 +14,16 @@ com foco em **cortes, medições, propriedades BIM e detecção de conflitos**.
 - Painel de propriedades: atributos, conjuntos de propriedades (Psets) e quantidades (Qtos).
 - Fase larga da detecção de conflitos (`findCandidatePairs`), testada contra força bruta.
 - Casca desktop em Electron que reaproveita 100% do build web.
+- **Cache local** (`.frag` no armazenamento privado do navegador): a reabertura do mesmo arquivo pula a conversão.
+- **Vários modelos** ao mesmo tempo, cada um com mostrar/ocultar e fechar.
+- **Filtros por classe IFC** (vigas, lajes, pilares…) com contagem de elementos.
+- **Busca** por nome ou classe, sem diferenciar acentos, com enquadramento automático da câmera.
+- **Isolar** o elemento selecionado e **Mostrar tudo**.
+- **Exportar para Excel (CSV)** as propriedades de um elemento ou de uma classe inteira (padrão brasileiro: `;` e vírgula decimal).
 
-Medido em 11/12/2026 com o modelo de exemplo `school_str.ifc` (8,2 MB, Revit): conversão em **3,3 s**
-num Chrome headless com renderização por software.
+Medido com o modelo de exemplo `school_str.ifc` (8,2 MB, Revit) num Chrome headless com renderização
+por software: primeira abertura em **3,7 s**, reabertura pelo cache em **1,4 s**; exportação das
+375 vigas com todas as propriedades em CSV.
 
 ## Estrutura
 
@@ -57,7 +64,6 @@ pnpm desktop      # build web + abre o app desktop
 
 | Fase | Entrega |
 |---|---|
-| F1 | Cache `.frag` (reabertura rápida), filtros por classe IFC, busca, exportar propriedades, vários modelos |
 | F2 | Planos e caixa de corte, medições de distância, área, ângulo e volume |
 | F3 | Detecção de conflitos completa: fase fina, regras A×B, tolerância e folga, relatório e BCF |
 | F4 | Instaladores desktop, abrir `.ifc` por duplo clique, atualização automática, PWA |

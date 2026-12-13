@@ -44,3 +44,51 @@ export function normalizeSpatialTree(
     },
   ];
 }
+
+/** Classes que formam a "estrutura" do edifício, não elementos construtivos. */
+const SPATIAL_CLASSES = new Set(["IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCFACILITY", "IFCFACILITYPART"]);
+
+export interface CategoryGroup {
+  category: string;
+  localIds: number[];
+}
+
+/** Agrupa os elementos da árvore por classe IFC (para filtros de visibilidade e exportação). */
+export function categoriesFromTree(nodes: readonly SpatialNode[]): CategoryGroup[] {
+  const map = new Map<string, number[]>();
+  const walk = (list: readonly SpatialNode[]) => {
+    for (const node of list) {
+      if (node.category && node.localId !== null && !SPATIAL_CLASSES.has(node.category)) {
+        let ids = map.get(node.category);
+        if (!ids) map.set(node.category, (ids = []));
+        ids.push(node.localId);
+      }
+      walk(node.children);
+    }
+  };
+  walk(nodes);
+  return [...map.entries()]
+    .map(([category, localIds]) => ({ category, localIds }))
+    .sort((a, b) => b.localIds.length - a.localIds.length || a.category.localeCompare(b.category));
+}
+
+const fold = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+
+/** Busca por nome ou classe, insensível a acentos e maiúsculas. */
+export function searchTree(nodes: readonly SpatialNode[], query: string, limit = 200): SpatialNode[] {
+  const q = fold(query.trim());
+  if (!q) return [];
+  const out: SpatialNode[] = [];
+  const walk = (list: readonly SpatialNode[]): boolean => {
+    for (const node of list) {
+      if (out.length >= limit) return false;
+      const name = node.name ? fold(node.name) : "";
+      const cls = node.category ? fold(node.category.replace(/^IFC/, "")) : "";
+      if (node.localId !== null && (name.includes(q) || cls.includes(q))) out.push(node);
+      if (!walk(node.children)) return false;
+    }
+    return true;
+  };
+  walk(nodes);
+  return out;
+}
