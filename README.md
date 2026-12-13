@@ -5,7 +5,31 @@ com foco em **cortes, medições, propriedades BIM e detecção de conflitos**.
 
 > Proposta de arquitetura e plano de MVP: ver [docs/arquitetura.md](docs/arquitetura.md).
 
-## Estado atual (v0.2)
+## Estado atual (v0.3)
+
+### Novidades da v0.3: rastreabilidade e armaduras
+
+- **Rastreabilidade de cada elemento**: GlobalId, Tag de origem, tipo, material, pavimento e
+  disciplina, sempre com o critério usado. O material vem do próprio elemento ou, se ele não tiver,
+  do seu tipo (`IfcRelDefinesByType`), percorrendo camadas, perfis, constituintes e listas.
+- **Disciplina** por regras explícitas, nesta ordem: `LoadBearing` verdadeiro, classe IFC
+  estrutural, "Structural/Estrutural" no nome ou tipo, classe de instalações, classe arquitetônica.
+- **Aba Armaduras** (`IfcReinforcingBar`): quantidade, comprimento total e massa de aço; tabelas por
+  bitola, por pavimento e por elemento hospedeiro; 3D colorido por bitola; armaduras dentro dos
+  hospedeiros transparentes.
+- Diâmetro lido de `NominalDiameter` ou, na falta dele, do raio do `IfcSweptDiskSolid` na
+  geometria. Comprimento de `BarLength` ou do parâmetro de comprimento (ex.: `Longitud`). Massa =
+  π·r²·L·7.850 kg/m³. Cada barra registra a origem de cada número.
+- **Elemento hospedeiro** inferido pela geometria (o menor elemento estrutural cuja caixa
+  envolvente contém a barra), com o grau de confiança, quando o IFC não declara a relação.
+- **Relatórios de rastreabilidade e de armaduras** em HTML (com gráficos, imprimível em PDF) e CSV
+  (uma linha por elemento ou por barra).
+
+Conferido contra uma leitura independente do IFC (script Python que não usa o motor do app), no
+`school_str.ifc`: 619 barras, 6.432,41 m e 14.279,64 kg, idênticos por bitola (19M, 16M, 13M) e por
+pavimento; materiais idênticos classe a classe.
+
+### Recursos anteriores
 
 - Abre arquivos `.ifc` localmente (nada é enviado a servidores), por botão ou arrastando o arquivo.
 - Navegação 3D (órbita, zoom, deslocamento) e grade de referência.
