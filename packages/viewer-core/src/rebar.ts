@@ -21,7 +21,57 @@ export function rebarDesignation(objectType: string | null, name: string | null)
   return name?.trim() || "(sem designação)";
 }
 
-export type HostConfidence = "contida" | "centro" | "nenhum";
+/** "declarada": relação do IFC ou nome do elemento no próprio nome da barra (padrão Eberick). */
+export type HostConfidence = "declarada" | "contida" | "centro" | "nenhum";
+
+/** Tipo de armadura (classe IFC). */
+export type ReinforcementKind = "barra" | "tela" | "cabo" | "ancoragem";
+
+export const KIND_BY_CLASS: Record<string, ReinforcementKind> = {
+  IFCREINFORCINGBAR: "barra",
+  IFCREINFORCINGMESH: "tela",
+  IFCTENDON: "cabo",
+  IFCTENDONANCHOR: "ancoragem",
+};
+
+// ─── Geometria das diretrizes (comprimento real da barra, inclusive dobras e curvas) ──
+
+export type P3 = readonly [number, number, number];
+
+export const dist3 = (a: P3, b: P3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+export function polylineLength(points: readonly P3[]): number {
+  let L = 0;
+  for (let i = 1; i < points.length; i++) L += dist3(points[i - 1]!, points[i]!);
+  return L;
+}
+
+/** Comprimento do arco que passa por três pontos (início, meio, fim), como no IfcArcIndex. */
+export function arcLength3(a: P3, b: P3, c: P3): number {
+  const ab = dist3(a, b);
+  const bc = dist3(b, c);
+  const ca = dist3(c, a);
+  const s = (ab + bc + ca) / 2;
+  const area = Math.sqrt(Math.max(0, s * (s - ab) * (s - bc) * (s - ca)));
+  if (area < 1e-12) return ab + bc; // pontos colineares: é reta
+  const R = (ab * bc * ca) / (4 * area);
+  // ângulo central do arco a→c que passa por b
+  const half = (chord: number) => 2 * Math.asin(Math.min(1, chord / (2 * R)));
+  let theta = half(ab) + half(bc);
+  if (theta > 2 * Math.PI) theta = 2 * Math.PI;
+  return R * theta;
+}
+
+/** Comprimento de um arco de circunferência de raio R entre dois parâmetros angulares. */
+export function circleArcLength(radius: number, t1: number, t2: number, angleToRad: number, sense = true): number {
+  let d = (t2 - t1) * angleToRad;
+  if (!sense) d = -d;
+  while (d < 0) d += 2 * Math.PI;
+  return radius * d;
+}
+
+/** Desenvolvimento retificado de uma barra (para a tabela de aço), em metros arredondados a 1 cm. */
+export const roundCm = (m: number) => Math.round(m * 100) / 100;
 
 const TOL = 0.02; // 2 cm de tolerância (cobrimento, arredondamentos)
 const inside = (p: Vec, b: BoxLike, t: number) =>
@@ -63,6 +113,14 @@ export interface RebarRecord {
   hostGuid?: string | null;
   radiusSource?: string;
   lengthSource?: string;
+  /** Barra, tela, cabo ou ancoragem. Ausente = barra. */
+  kind?: ReinforcementKind;
+  /** Função da barra (ex.: "Estribo", "Inferior X"), quando o arquivo informa. */
+  role?: string | null;
+  /** Volume de aço medido na geometria (Σ π·r²·L de cada sólido varrido), em m³. */
+  volumeM3?: number | null;
+  /** Como o hospedeiro foi identificado. */
+  hostSource?: string;
 }
 
 export interface RebarGroup {
@@ -87,10 +145,62 @@ export interface RebarSummary {
   byHost: RebarGroup[];
   byHostCategory: RebarGroup[];
   byMaterial: RebarGroup[];
+  byRole: RebarGroup[];
+  byKind: RebarGroup[];
+  /** Massa medida por diâmetro (mm) → kg, para conferir com os quantitativos declarados. */
+  massByDiameter: Map<number, number>;
 }
 
-export const massKg = (b: Pick<RebarRecord, "radiusM" | "lengthM">, density: number) =>
-  b.radiusM !== null && b.lengthM !== null ? Math.PI * b.radiusM ** 2 * b.lengthM * density : 0;
+export const massKg = (b: Pick<RebarRecord, "radiusM" | "lengthM"> & { volumeM3?: number | null }, density: number) =>
+  b.volumeM3 != null ? b.volumeM3 * density : b.radiusM !== null && b.lengthM !== null ? Math.PI * b.radiusM ** 2 * b.lengthM * density : 0;
+
+/** Diâmetro em mm, arredondado a 0,1 mm. */
+export const diameterMmOf = (b: Pick<RebarRecord, "radiusM">) => (b.radiusM === null ? null : Math.round(b.radiusM * 20000) / 10);
+
+// ─── Tabela de aço (lista de corte) ─────────────────────────────────────────
+
+export interface ScheduleRow {
+  position: string;
+  host: string;
+  diameterMm: number | null;
+  role: string | null;
+  quantity: number;
+  unitLengthM: number | null;
+  totalLengthM: number;
+  massKg: number;
+  localIds: number[];
+}
+
+/**
+ * Agrupa barras idênticas (mesmo hospedeiro, diâmetro, função e comprimento a 1 cm) em
+ * posições N1, N2… por hospedeiro, como a tabela de aço das pranchas.
+ */
+export function bendingSchedule(bars: readonly RebarRecord[], density = 7850): ScheduleRow[] {
+  const groups = new Map<string, ScheduleRow>();
+  for (const b of bars) {
+    const host = b.hostLabel ?? "(sem hospedeiro)";
+    const d = diameterMmOf(b);
+    const L = b.lengthM === null ? null : roundCm(b.lengthM);
+    const key = `${host}|${d}|${b.role ?? ""}|${L}`;
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { position: "", host, diameterMm: d, role: b.role ?? null, quantity: 0, unitLengthM: L, totalLengthM: 0, massKg: 0, localIds: [] }));
+    g.quantity++;
+    g.totalLengthM += b.lengthM ?? 0;
+    g.massKg += massKg(b, density);
+    g.localIds.push(b.localId);
+  }
+  const rows = [...groups.values()].sort(
+    (a, b) => a.host.localeCompare(b.host, "pt-BR", { numeric: true }) || (b.diameterMm ?? 0) - (a.diameterMm ?? 0) || (b.unitLengthM ?? 0) - (a.unitLengthM ?? 0),
+  );
+  const counter = new Map<string, number>();
+  for (const r of rows) {
+    const n = (counter.get(r.host) ?? 0) + 1;
+    counter.set(r.host, n);
+    r.position = `N${n}`;
+    r.totalLengthM = Math.round(r.totalLengthM * 1e4) / 1e4;
+  }
+  return rows;
+}
 
 function group(bars: readonly RebarRecord[], keyOf: (b: RebarRecord) => string, density: number): RebarGroup[] {
   const map = new Map<string, RebarGroup & { radii: Set<number> }>();
@@ -123,5 +233,12 @@ export function summarizeRebars(bars: readonly RebarRecord[], density = 7850): R
     byHost: group(bars, (b) => b.hostLabel ?? "(hospedeiro não identificado)", density),
     byHostCategory: group(bars, (b) => b.hostCategory ?? "(não identificado)", density),
     byMaterial: group(bars, (b) => b.material ?? "(material não informado)", density),
+    byRole: group(bars, (b) => b.role ?? "(sem função)", density),
+    byKind: group(bars, (b) => b.kind ?? "barra", density),
+    massByDiameter: bars.reduce((m, b) => {
+      const d = diameterMmOf(b);
+      if (d !== null && (b.kind ?? "barra") === "barra") m.set(d, (m.get(d) ?? 0) + massKg(b, density));
+      return m;
+    }, new Map<number, number>()),
   };
 }

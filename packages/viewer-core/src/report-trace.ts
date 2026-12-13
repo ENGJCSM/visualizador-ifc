@@ -4,6 +4,8 @@
 import { svgBarChart } from "./reports";
 import type { RebarRecord, RebarSummary, RebarGroup } from "./rebar";
 import type { TraceRecord, TraceSummary } from "./traceability";
+import type { EberickRow, EberickSummary, SteelCheckRow } from "./eberick";
+import type { IfcTextScan } from "./ifc-text";
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const n = (v: number | null | undefined, d = 2) =>
@@ -126,7 +128,7 @@ export function buildRebarHtml(input: { modelName: string; generatedAt: Date; ba
     return page(`Armaduras: ${input.modelName}`, `<h1>Armaduras: ${esc(input.modelName)}</h1><p>Este arquivo não contém elementos IfcReinforcingBar.</p>`);
   }
   const colors = new Map(s.byDesignation.map((g, i) => [g.key, SERIES_LIGHT[i] ?? OTHER_COLOR]));
-  const conf = { contida: 0, centro: 0, nenhum: 0 };
+  const conf = { declarada: 0, contida: 0, centro: 0, nenhum: 0 };
   for (const b of bars) conf[b.hostConfidence ?? "nenhum"]++;
   const radiusSources = new Map<string, number>();
   const lengthSources = new Map<string, number>();
@@ -156,7 +158,7 @@ export function buildRebarHtml(input: { modelName: string; generatedAt: Date; ba
   <li><b>Comprimento</b>: ${src(lengthSources)}. Convertido para metros.</li>
   <li><b>Massa</b>: m = π · r² · L · ρ, com ρ = ${s.densityKgM3.toLocaleString("pt-BR")} kg/m³ (massa específica de referência do aço). ${kgPerM !== null ? `Média resultante: ${n(kgPerM, 3)} kg/m.` : ""}</li>
   <li><b>Pavimento e material</b>: lidos do IFC (estrutura espacial e IfcRelAssociatesMaterial).</li>
-  <li><b>Elemento hospedeiro</b>: o arquivo não declara a relação barra → elemento; ela foi <b>inferida pela geometria</b>: o menor elemento estrutural (viga, pilar, laje, parede, fundação…) cuja caixa envolvente contém a barra, com 2 cm de tolerância. Barra inteira dentro da caixa: <b>${conf.contida}</b>; apenas o centro dentro: <b>${conf.centro}</b>; sem hospedeiro encontrado: <b>${conf.nenhum}</b>.</li>
+  <li><b>Elemento hospedeiro</b>: primeiro pelo <b>nome da barra</b> (padrão Eberick "V1 - Estribo": o prefixo é o nome do elemento; quando o nome se repete, como pilar e sapata "P1", vale o elemento que contém a barra): <b>${conf.declarada}</b>. Na falta do nome, <b>inferido pela geometria</b>: o menor elemento estrutural cuja caixa envolvente contém a barra, com 2 cm de tolerância. Barra inteira dentro da caixa: <b>${conf.contida}</b>; apenas o centro dentro: <b>${conf.centro}</b>; sem hospedeiro encontrado: <b>${conf.nenhum}</b>.</li>
 </ol>
 ${s.withoutRadius || s.withoutLength ? `<p class="warn">Atenção: ${s.withoutRadius} barra(s) sem diâmetro e ${s.withoutLength} sem comprimento no IFC. Elas entram na contagem, mas não na massa.</p>` : ""}
 
@@ -178,8 +180,82 @@ ${groupTable("Elemento hospedeiro (nome · Tag)", s.byHost, { limit: 40 })}
 
 <h2>6. Por material</h2>
 ${groupTable("Material", s.byMaterial)}
+${s.byRole.length > 1 ? `<h2>6a. Por função da barra</h2>\n${groupTable("Função", s.byRole, { limit: 40 })}` : ""}
 
 <h2>7. Quadro de barras</h2>
 <p>A relação barra a barra (${s.count.toLocaleString("pt-BR")} linhas: GlobalId, Tag, designação, diâmetro, comprimento, massa, pavimento, material, hospedeiro e confiança) está no arquivo CSV "Armaduras".</p>`,
+  );
+}
+
+// ─── Relatório Eberick ──────────────────────────────────────────────────────
+
+export interface EberickReportInput {
+  modelName: string;
+  generatedAt: Date;
+  scan: IfcTextScan | null;
+  summary: EberickSummary;
+  rows: EberickRow[];
+  steelCheck: SteelCheckRow[];
+  rebarCount: number;
+}
+
+export function buildEberickHtml(input: EberickReportInput): string {
+  const { summary: s, scan } = input;
+  const h = scan?.header;
+  const app = scan?.application;
+  const st = s.status;
+  const items = (kind: string[]) => s.items.filter((i) => kind.includes(i.kind));
+  const itemTable = (title: string, list: typeof s.items) =>
+    list.length
+      ? `<h3>${esc(title)}</h3><table><thead><tr><th>Insumo</th><th class="num">Elementos</th><th class="num">Quantidade</th><th>Un.</th></tr></thead><tbody>${list
+          .map((i) => `<tr><td>${esc(i.spec)}</td><td class="num">${i.elements}</td><td class="num">${n(i.value, i.unit === "kg" ? 1 : 3)}</td><td>${esc(i.unit)}</td></tr>`)
+          .join("")}</tbody></table>`
+      : "";
+  const notDesigned = input.rows.filter((r) => r.info.status === "nao-dimensionado" || r.info.status === "erro");
+  return page(
+    `Eberick: ${input.modelName}`,
+    `<h1>Relatório Eberick: ${esc(input.modelName)}</h1>
+<p class="meta">Gerado em ${input.generatedAt.toLocaleString("pt-BR")} pelo Visualizador IFC, a partir dos conjuntos de propriedades AltoQi_Eberick do arquivo.</p>
+<div class="tiles">
+  <div class="tile"><b>${s.eberickElements.toLocaleString("pt-BR")}</b><span>elementos com dados do Eberick</span></div>
+  <div class="tile"><b>${n(s.concreteM3, 2)} m³</b><span>concreto</span></div>
+  <div class="tile"><b>${n(s.formworkM2, 1)} m²</b><span>fôrma</span></div>
+  <div class="tile"><b>${n(s.steelKg, 1)} kg</b><span>aço declarado</span></div>
+</div>
+<h2>1. Origem do arquivo</h2>
+<table><tbody>
+<tr><th>Programa</th><td>${esc([app?.name, app?.version].filter(Boolean).join(" ") || h?.originatingSystem || "—")}</td></tr>
+<tr><th>Exportado por</th><td>${esc(app?.person || h?.authors.join(", ") || "—")}</td></tr>
+<tr><th>Data da exportação</th><td>${esc(h?.timeStamp ?? "—")}</td></tr>
+<tr><th>Gerador IFC</th><td>${esc(h?.preprocessor || "—")}</td></tr>
+<tr><th>Esquema / visão</th><td>${esc([h?.schema, ...(h?.description ?? [])].filter(Boolean).join(" · ") || "—")}</td></tr>
+<tr><th>Unidade de comprimento</th><td>${esc(scan?.units.lengthLabel ?? "—")}</td></tr>
+</tbody></table>
+${(scan?.schema.warnings ?? []).map((w) => `<p class="warn">${esc(w)}</p>`).join("")}
+<h2>2. Situação do dimensionamento</h2>
+<p>Dimensionados: <b>${st.dimensionado.length}</b> · Não dimensionados: <b>${st["nao-dimensionado"].length}</b> · Com erro: <b>${st.erro.length}</b> · Sem status: <b>${st["sem-status"].length}</b>.</p>
+${notDesigned.length ? `<table><thead><tr><th>Elemento</th><th>Tipo</th><th>Pavimento</th><th>Status</th></tr></thead><tbody>${notDesigned.map((r) => `<tr><td>${esc(r.name ?? "—")}</td><td>${esc(r.info.elementType ?? cls(r.category))}</td><td>${esc(r.storey ?? "—")}</td><td class="warn">${r.info.status === "erro" ? "Erro" : "Não dimensionado"}</td></tr>`).join("")}</tbody></table>` : '<p class="note">Todos os elementos com status estão dimensionados.</p>'}
+<h2>3. Quantitativos (declarados pelo Eberick)</h2>
+${itemTable("Concreto", items(["concreto"]))}
+${itemTable("Fôrma", items(["forma"]))}
+${itemTable("Aço", items(["armadura", "tela", "protensao"]))}
+${itemTable("Outros", items(["outro"]))}
+<figure>${svgBarChart({ title: "Aço declarado por bitola (kg)", data: [...s.steelByDiameter.entries()].sort((a, b) => a[0] - b[0]).map(([d, kg]) => ({ label: `ø ${n(d, 1)}`, value: kg })), theme: "light", unit: "kg", decimals: 1 })}</figure>
+<h2>4. Por pavimento</h2>
+<table><thead><tr><th>Pavimento</th><th class="num">Elementos</th><th class="num">Concreto (m³)</th><th class="num">Fôrma (m²)</th><th class="num">Aço (kg)</th><th class="num">Taxa (kg/m³)</th></tr></thead><tbody>
+${s.byStorey.map((r) => `<tr><td>${esc(r.storey)}</td><td class="num">${r.elements}</td><td class="num">${n(r.concreteM3, 3)}</td><td class="num">${n(r.formworkM2, 2)}</td><td class="num">${n(r.steelKg, 1)}</td><td class="num">${r.concreteM3 > 0 ? n(r.steelKg / r.concreteM3, 1) : "—"}</td></tr>`).join("")}
+</tbody></table>
+<h2>5. Por tipo de elemento</h2>
+<table><thead><tr><th>Tipo</th><th class="num">Elementos</th><th class="num">Concreto (m³)</th><th class="num">Fôrma (m²)</th><th class="num">Aço (kg)</th><th class="num">Taxa (kg/m³)</th></tr></thead><tbody>
+${s.byType.map((r) => `<tr><td>${esc(r.type)}</td><td class="num">${r.elements}</td><td class="num">${n(r.concreteM3, 3)}</td><td class="num">${n(r.formworkM2, 2)}</td><td class="num">${n(r.steelKg, 1)}</td><td class="num">${r.concreteM3 > 0 ? n(r.steelKg / r.concreteM3, 1) : "—"}</td></tr>`).join("")}
+</tbody></table>
+<h2>6. Conferência do aço: declarado × barras 3D</h2>
+${input.steelCheck.length
+  ? `<p>Compara, por bitola, o aço dos quantitativos do Eberick com o aço medido nas ${input.rebarCount.toLocaleString("pt-BR")} barras 3D do arquivo (π·r²·L·7.850 kg/m³, L medido na diretriz da barra), acrescido de 10% de perdas como faz o Eberick nos quantitativos. Tolerância: 3%.</p>
+<table><thead><tr><th>Bitola</th><th class="num">Declarado (kg)</th><th class="num">Barras 3D (kg)</th><th class="num">3D + 10% (kg)</th><th class="num">Diferença (kg)</th><th class="num">Diferença</th><th>Resultado</th></tr></thead><tbody>
+${input.steelCheck.map((r) => `<tr><td>ø ${n(r.diameterMm, 1)} mm</td><td class="num">${n(r.declaredKg, 1)}</td><td class="num">${n(r.measuredKg, 1)}</td><td class="num">${n(r.measuredWithLossKg, 1)}</td><td class="num">${n(r.diffKg, 1)}</td><td class="num">${r.diffPct === null ? "—" : `${n(r.diffPct, 1)}%`}</td><td class="${r.ok === false ? "warn" : ""}">${r.ok === null ? "só em um lado" : r.ok ? "confere" : "diverge"}</td></tr>`).join("")}
+</tbody></table>
+<p class="note">Diferenças pequenas são esperadas: o Eberick soma comprimentos de pranchas (com arredondamentos e emendas) e o modelo 3D traz as barras posicionadas. Divergências grandes indicam barras ausentes no 3D (o Eberick ainda não exporta, por exemplo, armaduras de pré-moldados, vigas curvas e reservatórios) ou quantitativos desatualizados.</p>`
+  : '<p class="note">Sem dados para conferir: o arquivo precisa ter quantitativos (opção "Quantitativos") e armaduras 3D (opção "Exportar armaduras 3D").</p>'}`,
   );
 }
