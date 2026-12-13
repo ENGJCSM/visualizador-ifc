@@ -6,6 +6,8 @@ import {
   descendantIds,
   findNode,
   type CategoryGroup,
+  scanIfcBlob,
+  type IfcTextScan,
   type ProjectUnits,
   type StoreyRow,
   type ElementProperties,
@@ -19,6 +21,9 @@ import { ReportView } from "./ReportView";
 import { StoreysPanel } from "./StoreysPanel";
 import { RebarPanel } from "./RebarPanel";
 import { TracePanel } from "./TracePanel";
+import { EberickPanel } from "./EberickPanel";
+import { RebarStudio } from "./RebarStudio";
+import { BabylonView } from "./BabylonView";
 import { forgetAnalysis } from "./analysis";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { SearchPanel } from "./SearchPanel";
@@ -27,7 +32,8 @@ import { downloadText } from "./download";
 import { fmtNumber } from "./format";
 
 type Status = { kind: "idle" | "loading" | "ready" | "error"; text: string };
-type Tab = "estrutura" | "classes" | "pavimentos" | "armaduras";
+type Tab = "estrutura" | "classes" | "pavimentos" | "armaduras" | "eberick";
+type View = "modelo" | "armaduras3d" | "babylon";
 
 export interface ModelState extends LoadedModel {
   tree: SpatialNode[];
@@ -38,6 +44,8 @@ export interface ModelState extends LoadedModel {
   storeys: StoreyRow[];
   /** O arquivo original (lido de novo só para análises que precisam do IFC bruto). */
   file: File;
+  /** Leitura textual: cabeçalho, aplicativo, unidade atribuída e coerência do esquema. */
+  scan: IfcTextScan | null;
 }
 
 const cache = new OpfsModelCache();
@@ -53,6 +61,7 @@ export function App() {
   const [query, setQuery] = useState("");
   const [showReport, setShowReport] = useState(false);
   const [selCount, setSelCount] = useState(0);
+  const [view, setView] = useState<View>("modelo");
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -90,6 +99,9 @@ export function App() {
     };
   }, [selection]);
 
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const activeModel = models.find((m) => m.id === (activeId ?? selection?.modelId)) ?? models.at(-1);
+
   const patchModel = (id: string, patch: (m: ModelState) => Partial<ModelState>) =>
     setModels((list) => list.map((m) => (m.id === id ? { ...m, ...patch(m) } : m)));
 
@@ -103,14 +115,21 @@ export function App() {
       }
       setStatus({ kind: "loading", text: `Abrindo ${file.name}…` });
       try {
+        const scanP = scanIfcBlob(file).catch(() => null);
         const model = await viewer.openIfcFile(file, cache);
         const tree = await viewer.getSpatialTree(model.id);
-        const units = await viewer.getUnits(model.id);
+        const scan = await scanP;
+        let units = await viewer.getUnits(model.id);
+        // O Eberick declara cm e m; vale a unidade ATRIBUÍDA ao projeto (IfcUnitAssignment).
+        if (scan?.units.lengthToSI && scan.units.lengthToSI !== units.length.toSI)
+          units = { ...units, length: { toSI: scan.units.lengthToSI, label: scan.units.lengthLabel ?? units.length.label } };
         const storeys = await viewer.getStoreys(model.id, tree, units);
-        setModels((m) => [...m, { ...model, tree, categories: categoriesFromTree(tree), visible: true, hidden: new Set(), units, storeys, file }]);
+        setModels((m) => [...m, { ...model, tree, categories: categoriesFromTree(tree), visible: true, hidden: new Set(), units, storeys, file, scan }]);
         const mb = fmtNumber(file.size / 1024 / 1024, 1);
         const how = model.fromCache ? "do cache local" : "convertido";
-        setStatus({ kind: "ready", text: `${file.name}: ${mb} MB, ${how} em ${fmtNumber(model.loadMs / 1000, 1)} s` });
+        const warn = scan?.schema.warnings.length ? ` · Atenção: ${scan.schema.warnings[0]}` : "";
+        const origin = scan?.application.name ? ` · ${scan.application.name}${scan.application.version ? ` ${scan.application.version}` : ""}` : "";
+        setStatus({ kind: warn ? "error" : "ready", text: `${file.name}: ${mb} MB, ${how} em ${fmtNumber(model.loadMs / 1000, 1)} s${origin}${warn}` });
       } catch (e) {
         setStatus({ kind: "error", text: `Não foi possível abrir ${file.name}: ${String(e)}` });
       }
@@ -216,6 +235,7 @@ export function App() {
               <button className={tab === "classes" ? "active" : ""} onClick={() => setTab("classes")}>Classes</button>
               <button className={tab === "pavimentos" ? "active" : ""} onClick={() => setTab("pavimentos")}>Pavimentos</button>
               <button className={tab === "armaduras" ? "active" : ""} onClick={() => setTab("armaduras")}>Armaduras</button>
+              <button className={tab === "eberick" ? "active" : ""} onClick={() => setTab("eberick")}>Eberick</button>
             </nav>
             {models.length === 0 && <p className="muted">Nenhum modelo carregado. Arraste um ou mais arquivos .ifc para a área 3D.</p>}
             {models.map((m) => (
@@ -237,9 +257,11 @@ export function App() {
                   <ClassesPanel model={m} onToggle={(g) => toggleCategory(m, g)} onExport={(g) => void exportCategory(m, g)} />
                 ) : tab === "pavimentos" ? (
                   <StoreysPanel model={m} onPick={(id) => isolateStorey(m, id)} />
-                ) : viewerRef.current ? (
+                ) : !viewerRef.current ? null : tab === "armaduras" ? (
                   <RebarPanel viewer={viewerRef.current} model={m} onStatus={(text) => setStatus({ kind: "ready", text })} />
-                ) : null}
+                ) : (
+                  <EberickPanel viewer={viewerRef.current} model={m} onStatus={(text) => setStatus({ kind: "ready", text })} />
+                )}
               </section>
             ))}
           </>
@@ -248,13 +270,34 @@ export function App() {
 
       <main
         className="viewport"
-        ref={viewportRef}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
           void openFiles([...e.dataTransfer.files]);
         }}
-      />
+      >
+        <div className="view-layer" ref={viewportRef} />
+        {viewerRef.current && (
+          <div className="view-layer" style={{ display: view === "armaduras3d" ? "block" : "none" }}>
+            <RebarStudio viewer={viewerRef.current} model={activeModel} />
+          </div>
+        )}
+        {viewerRef.current && (
+          <div className="view-layer" style={{ display: view === "babylon" ? "block" : "none" }}>
+            <BabylonView viewer={viewerRef.current} model={activeModel} active={view === "babylon"} />
+          </div>
+        )}
+        <nav className="view-tabs">
+          <button className={view === "modelo" ? "active" : ""} onClick={() => setView("modelo")}>Modelo 3D</button>
+          <button className={view === "armaduras3d" ? "active" : ""} onClick={() => setView("armaduras3d")}>Armaduras 3D</button>
+          <button className={view === "babylon" ? "active" : ""} onClick={() => setView("babylon")}>Babylon.js</button>
+          {view !== "modelo" && models.length > 1 && (
+            <select value={activeModel?.id ?? ""} onChange={(e) => setActiveId(e.target.value)}>
+              {models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </select>
+          )}
+        </nav>
+      </main>
 
       <aside className="panel right">
         <h2>Propriedades{selCount > 1 ? ` · ${selCount} selecionados` : ""}</h2>

@@ -10,7 +10,35 @@ import { buildPropertiesTable, toCsv } from "./table";
 import { aggregateByClass, buildStoreyTable, parseUnits, type ClassSummary, type ProjectUnits, type StoreyRow } from "./reports";
 import { descendantIds } from "./spatial";
 import { disciplineOf, loadBearingFrom, materialsFrom, storeyIndex, type TraceRecord } from "./traceability";
-import { inferHosts, rebarDesignation, type RebarRecord } from "./rebar";
+import {
+  KIND_BY_CLASS,
+  arcLength3,
+  circleArcLength,
+  dist3,
+  inferHosts,
+  polylineLength,
+  rebarDesignation,
+  type HostConfidence,
+  type P3,
+  type RebarRecord,
+  type ReinforcementKind,
+} from "./rebar";
+import { splitBarName } from "./eberick";
+import { extractMeshes, type ExtractOptions, type ExtractedScene } from "./meshes";
+
+/** Parâmetros de uma armadura lidos do IFC (unidade do arquivo). */
+export interface ReinforcementParams {
+  kind: ReinforcementKind;
+  radius: number | null;
+  radiusSource: string;
+  /** BarLength > 0 (0 é tratado como ausente). */
+  barLength: number | null;
+  /** Soma dos comprimentos das diretrizes dos sólidos varridos. */
+  geoLength: number | null;
+  /** Soma de π·r²·L dos sólidos varridos. */
+  geoVolume: number | null;
+  sweptCount: number;
+}
 
 export interface ViewerOptions {
   /** URL do worker do Fragments (ex.: `import url from "@thatopen/fragments/worker?url"`). */
@@ -350,71 +378,207 @@ export class IfcViewer {
     return out;
   }
 
-  /**
-   * Lê do próprio arquivo IFC, com o web-ifc, os parâmetros geométricos de cada armadura:
-   * raio do IfcSweptDiskSolid (ou NominalDiameter) e BarLength, quando existirem.
-   * Valores na unidade do arquivo; a conversão é feita por quem chama.
-   */
-  async readRebarParameters(bytes: Uint8Array): Promise<Map<string, { radius: number | null; radiusSource: string; barLength: number | null }>> {
-    // Instância própria do web-ifc: a do IfcLoader é liberada após cada conversão.
+  /** Instância própria do web-ifc (a do IfcLoader é liberada após cada conversão). */
+  private async ifcApi(): Promise<WEBIFC.IfcAPI> {
     if (!this.rebarApi) {
       const api = new WEBIFC.IfcAPI();
       api.SetWasmPath(this.wasmPath, true);
       await api.Init();
       this.rebarApi = api;
     }
-    const api = this.rebarApi;
+    return this.rebarApi;
+  }
+
+  /**
+   * Lê do próprio arquivo IFC, com o web-ifc, a geometria de cada armadura (barras, telas,
+   * cabos e ancoragens): raio e comprimento de cada IfcSweptDiskSolid, medindo a diretriz
+   * (polilinhas, curvas compostas, arcos, curvas indexadas) e aplicando a escala dos
+   * IfcMappedItem. Valores na unidade do arquivo; a conversão é feita por quem chama.
+   */
+  async readReinforcement(bytes: Uint8Array): Promise<Map<string, ReinforcementParams>> {
+    const api = await this.ifcApi();
     const mid = api.OpenModel(bytes, { COORDINATE_TO_ORIGIN: false });
-    const out = new Map<string, { radius: number | null; radiusSource: string; barLength: number | null }>();
+    const out = new Map<string, ReinforcementParams>();
     try {
+      const line = (id: number) => api.GetLine(mid, id, false) as Record<string, unknown> & { type: number };
       const ref = (v: unknown): number | null => (v && typeof v === "object" && "value" in v && typeof (v as { value: unknown }).value === "number" ? ((v as { value: number }).value) : null);
       const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-      const radiusOfItem = (id: number, depth: number): number | null => {
-        if (depth > 6) return null;
-        const l = api.GetLine(mid, id, false) as Record<string, unknown> & { type: number };
-        if (l.type === WEBIFC.IFCSWEPTDISKSOLID || l.type === WEBIFC.IFCSWEPTDISKSOLIDPOLYGONAL) return ref(l.Radius);
-        if (l.type === WEBIFC.IFCMAPPEDITEM) {
-          const map = ref(l.MappingSource);
-          const repId = map !== null ? ref((api.GetLine(mid, map, false) as Record<string, unknown>).MappedRepresentation) : null;
-          return repId !== null ? radiusOfRep(repId, depth + 1) : null;
-        }
-        if (l.type === WEBIFC.IFCBOOLEANRESULT || l.type === WEBIFC.IFCBOOLEANCLIPPINGRESULT) {
-          const first = ref(l.FirstOperand);
-          return first !== null ? radiusOfItem(first, depth + 1) : null;
-        }
-        return null;
+      const nums = (v: unknown): number[] => list(v).map((x) => (typeof x === "number" ? x : ref(x))).filter((x): x is number => x !== null);
+      const point = (id: number): P3 => {
+        const c = nums(line(id).Coordinates);
+        return [c[0] ?? 0, c[1] ?? 0, c[2] ?? 0];
       };
-      const radiusOfRep = (repId: number, depth: number): number | null => {
-        const rep = api.GetLine(mid, repId, false) as Record<string, unknown>;
-        for (const it of list(rep.Items)) {
-          const id = ref(it);
-          const r = id !== null ? radiusOfItem(id, depth) : null;
-          if (r !== null) return r;
-        }
-        return null;
-      };
-      const ids = api.GetLineIDsWithType(mid, WEBIFC.IFCREINFORCINGBAR, true);
-      for (let i = 0; i < ids.size(); i++) {
-        const bar = api.GetLine(mid, ids.get(i), false) as Record<string, unknown>;
-        const guid = (bar.GlobalId as { value?: string } | undefined)?.value;
-        if (!guid) continue;
-        const nominal = ref(bar.NominalDiameter);
-        let radius: number | null = nominal !== null ? nominal / 2 : null;
-        let radiusSource = nominal !== null ? "atributo NominalDiameter" : "não informado";
-        if (radius === null) {
-          const shape = ref(bar.Representation);
-          if (shape !== null) {
-            for (const r of list((api.GetLine(mid, shape, false) as Record<string, unknown>).Representations)) {
-              const id = ref(r);
-              radius = id !== null ? radiusOfRep(id, 0) : null;
-              if (radius !== null) {
-                radiusSource = "IfcSweptDiskSolid.Radius (geometria)";
-                break;
+      // Unidade de ângulo (para arcos parametrizados).
+      let angleToRad = 1;
+      const angleIds = api.GetLineIDsWithType(mid, WEBIFC.IFCCONVERSIONBASEDUNIT, true);
+      for (let i = 0; i < angleIds.size(); i++) {
+        const u = line(angleIds.get(i));
+        const t = (u.UnitType as { value?: string } | undefined)?.value;
+        if (t === "PLANEANGLEUNIT" && /deg|grau/i.test(String((u.Name as { value?: string } | undefined)?.value ?? ""))) angleToRad = Math.PI / 180;
+      }
+
+      const curveMemo = new Map<number, number | null>();
+      const curveLength = (id: number, depth = 0): number | null => {
+        if (curveMemo.has(id)) return curveMemo.get(id)!;
+        if (depth > 8) return null;
+        const c = line(id);
+        let L: number | null = null;
+        switch (c.type) {
+          case WEBIFC.IFCPOLYLINE:
+            L = polylineLength(list(c.Points).map((p) => point(ref(p)!)));
+            break;
+          case WEBIFC.IFCCOMPOSITECURVE: {
+            let s = 0;
+            for (const seg of list(c.Segments)) {
+              const sl = line(ref(seg)!);
+              const parent = ref(sl.ParentCurve);
+              const l = parent !== null ? curveLength(parent, depth + 1) : null;
+              if (l === null) return null;
+              s += l;
+            }
+            L = s;
+            break;
+          }
+          case WEBIFC.IFCINDEXEDPOLYCURVE: {
+            const pl = line(ref(c.Points)!);
+            const pts: P3[] = list(pl.CoordList).map((row) => {
+              const v = nums(row);
+              return [v[0] ?? 0, v[1] ?? 0, v[2] ?? 0];
+            });
+            const segs = list(c.Segments);
+            if (!segs.length) L = polylineLength(pts);
+            else {
+              let s = 0;
+              for (const sg of segs) {
+                const o = sg as { type?: number; name?: string; value?: unknown; label?: string };
+                const idx = nums(o.value ?? o).map((k) => k - 1);
+                const isArc = /ARC/i.test(String(o.label ?? o.name ?? "")) || o.type === WEBIFC.IFCARCINDEX;
+                if (isArc && idx.length === 3) s += arcLength3(pts[idx[0]!]!, pts[idx[1]!]!, pts[idx[2]!]!);
+                else s += polylineLength(idx.map((k) => pts[k]!).filter(Boolean));
+              }
+              L = s;
+            }
+            break;
+          }
+          case WEBIFC.IFCTRIMMEDCURVE: {
+            const basis = line(ref(c.BasisCurve)!);
+            const trims = (t: unknown) => list(t).map((x) => x as { type?: number; value?: unknown });
+            const t1 = trims(c.Trim1);
+            const t2 = trims(c.Trim2);
+            const p1 = t1.map((x) => ref(x)).find((x) => x !== null);
+            const p2 = t2.map((x) => ref(x)).find((x) => x !== null);
+            const par1 = t1.find((x) => typeof x.value === "number" && x.type !== 5)?.value as number | undefined;
+            const par2 = t2.find((x) => typeof x.value === "number" && x.type !== 5)?.value as number | undefined;
+            const sense = (c.SenseAgreement as { value?: unknown } | undefined)?.value !== false && (c.SenseAgreement as { value?: unknown } | undefined)?.value !== "F";
+            if (basis.type === WEBIFC.IFCLINE) {
+              if (p1 != null && p2 != null) L = dist3(point(p1), point(p2));
+              else if (par1 !== undefined && par2 !== undefined) {
+                const dir = line(ref(basis.Dir)!);
+                const mag = Number((dir.Magnitude as { value?: number } | undefined)?.value ?? 1);
+                L = Math.abs(par2 - par1) * mag;
+              }
+            } else if (basis.type === WEBIFC.IFCCIRCLE) {
+              const R = Number((basis.Radius as { value?: number } | undefined)?.value ?? NaN);
+              if (par1 !== undefined && par2 !== undefined) {
+                const k = Math.abs(par2 - par1) > 2 * Math.PI + 1e-6 ? Math.PI / 180 : angleToRad;
+                L = circleArcLength(R, par1, par2, k, sense);
+              } else if (p1 != null && p2 != null) {
+                const a = point(p1);
+                const b = point(p2);
+                const chord = dist3(a, b);
+                L = 2 * R * Math.asin(Math.min(1, chord / (2 * R))); // arco menor
               }
             }
+            break;
           }
+          case WEBIFC.IFCCIRCLE:
+            L = 2 * Math.PI * Number((c.Radius as { value?: number } | undefined)?.value ?? NaN);
+            break;
+          case WEBIFC.IFCLINE:
+            L = null;
+            break;
+          default:
+            L = null;
         }
-        out.set(guid, { radius, radiusSource, barLength: ref(bar.BarLength) });
+        if (L !== null && !Number.isFinite(L)) L = null;
+        curveMemo.set(id, L);
+        return L;
+      };
+
+      type Swept = { radius: number; length: number | null };
+      const itemMemo = new Map<number, Swept[]>();
+      const sweptOfItem = (id: number, depth: number): Swept[] => {
+        if (depth > 6) return [];
+        if (itemMemo.has(id)) return itemMemo.get(id)!;
+        const l = line(id);
+        let res: Swept[] = [];
+        if (l.type === WEBIFC.IFCSWEPTDISKSOLID || l.type === WEBIFC.IFCSWEPTDISKSOLIDPOLYGONAL) {
+          const r = ref(l.Radius) ?? Number((l.Radius as { value?: number } | undefined)?.value ?? NaN);
+          const dir = ref(l.Directrix);
+          res = Number.isFinite(r) ? [{ radius: r, length: dir !== null ? curveLength(dir) : null }] : [];
+        } else if (l.type === WEBIFC.IFCMAPPEDITEM) {
+          const map = ref(l.MappingSource);
+          const target = ref(l.MappingTarget);
+          const scale = target !== null ? Number((line(target).Scale as { value?: number } | undefined)?.value ?? 1) || 1 : 1;
+          const repId = map !== null ? ref(line(map).MappedRepresentation) : null;
+          res = (repId !== null ? sweptOfRep(repId, depth + 1) : []).map((s) => ({ radius: s.radius * scale, length: s.length === null ? null : s.length * scale }));
+        } else if (l.type === WEBIFC.IFCBOOLEANRESULT || l.type === WEBIFC.IFCBOOLEANCLIPPINGRESULT) {
+          const first = ref(l.FirstOperand);
+          res = first !== null ? sweptOfItem(first, depth + 1) : [];
+        }
+        itemMemo.set(id, res);
+        return res;
+      };
+      const sweptOfRep = (repId: number, depth: number): Swept[] => list(line(repId).Items).flatMap((it) => {
+        const id = ref(it);
+        return id !== null ? sweptOfItem(id, depth) : [];
+      });
+
+      const classes: Array<[number, ReinforcementKind]> = [
+        [WEBIFC.IFCREINFORCINGBAR, "barra"],
+        [WEBIFC.IFCREINFORCINGMESH, "tela"],
+        [WEBIFC.IFCTENDON, "cabo"],
+        [WEBIFC.IFCTENDONANCHOR, "ancoragem"],
+      ];
+      const positive = (v: unknown) => {
+        const n = ref(v) ?? (typeof (v as { value?: unknown } | undefined)?.value === "number" ? ((v as { value: number }).value) : null);
+        return n !== null && n > 0 ? n : null;
+      };
+      for (const [cls, kind] of classes) {
+        const ids = api.GetLineIDsWithType(mid, cls, true);
+        for (let i = 0; i < ids.size(); i++) {
+          const el = line(ids.get(i));
+          const guid = (el.GlobalId as { value?: string } | undefined)?.value;
+          if (!guid) continue;
+          const shape = ref(el.Representation);
+          const swept: Swept[] = [];
+          if (shape !== null) {
+            const reps = list(line(shape).Representations).map(ref).filter((x): x is number => x !== null);
+            // Usa só a representação "Body" quando houver mais de uma (evita contar eixos).
+            const body = reps.filter((r) => /body/i.test(String((line(r).RepresentationIdentifier as { value?: string } | undefined)?.value ?? "")));
+            for (const r of body.length ? body : reps) swept.push(...sweptOfRep(r, 0));
+          }
+          const nominal = positive(el.NominalDiameter);
+          const barLength = positive(el.BarLength); // o Eberick grava 0: tratamos como ausente
+          const geoLength = swept.length && swept.every((s) => s.length !== null) ? swept.reduce((a, s) => a + s.length!, 0) : null;
+          const geoVolume = swept.length && swept.every((s) => s.length !== null) ? swept.reduce((a, s) => a + Math.PI * s.radius ** 2 * s.length!, 0) : null;
+          const radii = [...new Set(swept.map((s) => Math.round(s.radius * 1e9) / 1e9))];
+          let radius: number | null = nominal !== null ? nominal / 2 : null;
+          let radiusSource = nominal !== null ? "atributo NominalDiameter" : "não informado";
+          if (radius === null && radii.length === 1) {
+            radius = radii[0]!;
+            radiusSource = "IfcSweptDiskSolid.Radius (geometria)";
+          }
+          out.set(guid, {
+            kind,
+            radius,
+            radiusSource,
+            barLength,
+            geoLength,
+            geoVolume,
+            sweptCount: swept.length,
+          });
+        }
       }
     } finally {
       api.CloseModel(mid);
@@ -423,8 +587,9 @@ export class IfcViewer {
   }
 
   /**
-   * Análise completa das armaduras: designação, raio, comprimento, pavimento, material e
-   * hospedeiro (inferido geometricamente pelas caixas envolventes, em metros).
+   * Análise completa das armaduras: designação, função, raio, comprimento (com a origem de cada
+   * número), pavimento, material e hospedeiro. O hospedeiro vem primeiro do nome da barra
+   * (padrão Eberick "V1 - Estribo"), e só na falta dele da geometria (caixas envolventes).
    */
   async getRebarRecords(
     modelId: string,
@@ -433,46 +598,125 @@ export class IfcViewer {
     lengthToSI: number,
   ): Promise<RebarRecord[]> {
     const model = this.requireModel(modelId);
-    const bars = traces.filter((t) => t.category === "IFCREINFORCINGBAR");
+    const bars = traces.filter((t) => t.category !== null && t.category in KIND_BY_CLASS);
     if (bars.length === 0) return [];
-    const params = await this.readRebarParameters(new Uint8Array(await file.arrayBuffer()));
+    const params = await this.readReinforcement(new Uint8Array(await file.arrayBuffer()));
     const hostTraces = traces.filter((t) => t.category && HOST_CLASSES.some((re) => re.test(t.category!)));
     const [barBoxes, hostBoxes] = await Promise.all([
       model.getBoxes(bars.map((b) => b.localId)),
       hostTraces.length ? model.getBoxes(hostTraces.map((h) => h.localId)) : Promise.resolve([] as THREE.Box3[]),
     ]);
-    const hosts = inferHosts(
-      bars.map((b, i) => ({ localId: b.localId, box: barBoxes[i]! })).filter((b) => b.box && !b.box.isEmpty()),
-      hostTraces.map((h, i) => ({ localId: h.localId, box: hostBoxes[i]! })).filter((h) => h.box && !h.box.isEmpty()),
+    const hostBox = new Map(hostTraces.map((h, i) => [h.localId, hostBoxes[i]!]));
+    const barBox = new Map(bars.map((b, i) => [b.localId, barBoxes[i]!]));
+    const geo = inferHosts(
+      bars.map((b) => ({ localId: b.localId, box: barBox.get(b.localId)! })).filter((b) => b.box && !b.box.isEmpty()),
+      hostTraces.map((h) => ({ localId: h.localId, box: hostBox.get(h.localId)! })).filter((h) => h.box && !h.box.isEmpty()),
     );
+    // Índice de hospedeiros por nome (o Eberick repete nomes entre pilar e sapata: "P1").
+    const byName = new Map<string, Array<TraceRecord & { props: ElementProperties }>>();
+    for (const h of hostTraces) {
+      if (!h.name) continue;
+      const k = h.name.trim();
+      byName.set(k, [...(byName.get(k) ?? []), h]);
+    }
     const byId = new Map(traces.map((t) => [t.localId, t]));
     const label = (t: TraceRecord) => `${(t.name ?? t.category ?? "").split(":").slice(-2).join(":").trim()} · #${t.tag ?? t.localId}`;
+    const vol = (b: { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }) =>
+      Math.max(0, b.max.x - b.min.x) * Math.max(0, b.max.y - b.min.y) * Math.max(0, b.max.z - b.min.z);
     return bars.map((b) => {
       const p = b.guid ? params.get(b.guid) : undefined;
+      const { host: hostName, role } = splitBarName(b.name);
+      // 1) hospedeiro declarado pelo nome
+      let host: (TraceRecord & { props: ElementProperties }) | undefined;
+      let confidence: HostConfidence = "nenhum";
+      let hostSource = "não identificado";
+      const cands = hostName ? byName.get(hostName) ?? [] : [];
+      if (cands.length === 1) {
+        host = cands[0];
+        confidence = "declarada";
+        hostSource = "nome da barra (padrão Eberick)";
+      } else if (cands.length > 1) {
+        // Mesmo nome em mais de um elemento: escolhe o que contém o centro da barra (ou o mais próximo).
+        const bb = barBox.get(b.localId);
+        const c = bb ? bb.getCenter(new THREE.Vector3()) : null;
+        let best: { t: (typeof cands)[number]; d: number; v: number } | null = null;
+        for (const t of cands) {
+          const hb = hostBox.get(t.localId);
+          if (!hb || !c) continue;
+          const d = hb.distanceToPoint(c);
+          const v = vol(hb);
+          if (!best || d < best.d - 1e-9 || (Math.abs(d - best.d) < 1e-9 && v < best.v)) best = { t, d, v };
+        }
+        if (best) {
+          host = best.t;
+          confidence = "declarada";
+          hostSource = "nome da barra + posição (nome repetido)";
+        }
+      }
+      // 2) inferência geométrica
+      if (!host) {
+        const h = geo.get(b.localId);
+        if (h?.host != null) {
+          host = byId.get(h.host);
+          confidence = h.confidence;
+          hostSource = "geometria (caixa envolvente)";
+        }
+      }
+      // Comprimento: BarLength > diretriz medida na geometria > propriedade de comprimento.
       const lenProp = b.props.groups
         .filter((g) => g.kind !== "attributes")
         .flatMap((g) => g.properties.map((x) => ({ ...x, g: g.name })))
-        .find((x) => typeof x.value === "number" && /length|longitud|comprimento/i.test(x.name) && /LENGTH|LengthValue/i.test(x.type ?? ""));
-      const lengthM = p?.barLength != null ? p.barLength * lengthToSI : lenProp ? (lenProp.value as number) * lengthToSI : null;
-      const h = hosts.get(b.localId);
-      const host = h?.host != null ? byId.get(h.host) : undefined;
+        .find((x) => typeof x.value === "number" && (x.value as number) > 0 && /length|longitud|comprimento/i.test(x.name) && /LENGTH|LengthValue/i.test(x.type ?? ""));
+      let lengthM: number | null = null;
+      let lengthSource = "não informado";
+      if (p?.barLength != null) {
+        lengthM = p.barLength * lengthToSI;
+        lengthSource = "atributo BarLength";
+      } else if (p?.geoLength != null) {
+        lengthM = p.geoLength * lengthToSI;
+        lengthSource = "diretriz do IfcSweptDiskSolid (geometria)";
+      } else if (lenProp) {
+        lengthM = (lenProp.value as number) * lengthToSI;
+        lengthSource = `${lenProp.g}.${lenProp.name}`;
+      }
+      const kind = p?.kind ?? KIND_BY_CLASS[b.category!] ?? "barra";
+      const radiusM = p?.radius != null ? p.radius * lengthToSI : null;
+      // Volume: para barras com raio nominal, π·r²·L; para telas/cabos, a soma da geometria.
+      let volumeM3: number | null = null;
+      if (kind !== "barra" && p?.geoVolume != null) volumeM3 = p.geoVolume * lengthToSI ** 3;
       return {
         localId: b.localId,
         guid: b.guid,
         tag: b.tag,
-        designation: rebarDesignation(b.objectType ?? b.typeName, b.name),
-        radiusM: p?.radius != null ? p.radius * lengthToSI : null,
+        designation:
+          !b.objectType && !b.typeName && role && radiusM !== null
+            ? `ø ${(Math.round(radiusM * 20000) / 10).toLocaleString("pt-BR", { minimumFractionDigits: 1 })} mm`
+            : rebarDesignation(b.objectType ?? b.typeName, b.name),
+        radiusM,
         radiusSource: p?.radiusSource ?? "não informado",
         lengthM,
-        lengthSource: p?.barLength != null ? "atributo BarLength" : lenProp ? `${lenProp.g}.${lenProp.name}` : "não informado",
+        lengthSource,
         storey: b.storey,
         material: b.materials[0] ?? null,
         hostLabel: host ? label(host) : null,
         hostCategory: host?.category ?? null,
         hostGuid: host?.guid ?? null,
-        hostConfidence: h?.confidence ?? "nenhum",
+        hostConfidence: confidence,
+        hostSource,
+        kind,
+        role,
+        volumeM3,
       };
     });
+  }
+
+  /**
+   * Malhas trianguladas do arquivo (em metros, já posicionadas), para as vistas de
+   * renderização avançada (Armaduras 3D e Babylon). Lê o IFC de novo com o web-ifc.
+   */
+  async extractMeshes(file: Blob, options: ExtractOptions = {}): Promise<ExtractedScene> {
+    const api = await this.ifcApi();
+    return extractMeshes(api, new Uint8Array(await file.arrayBuffer()), options);
   }
 
   /** Pinta grupos de elementos com cores próprias (ex.: armaduras por diâmetro). */

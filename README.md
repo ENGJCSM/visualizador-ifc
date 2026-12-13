@@ -5,7 +5,30 @@ com foco em **cortes, medições, propriedades BIM e detecção de conflitos**.
 
 > Proposta de arquitetura e plano de MVP: ver [docs/arquitetura.md](docs/arquitetura.md).
 
-## Estado atual (v0.3)
+## Estado atual (v0.4)
+
+### Novidades da v0.4: Eberick, estúdio de armaduras e Babylon.js
+
+- **Leitura fiel do IFC do Eberick**: unidade de comprimento atribuída ao projeto (o Eberick
+  exporta em **cm** e também declara m), textos com acentos codificados em STEP (`\S\`, `\X2\`),
+  programa, versão e data de exportação, e aviso quando um arquivo "IFC 2x3" é na verdade IFC4 adaptado.
+- **Aba Eberick**: status de dimensionamento (destaca no 3D os elementos não dimensionados),
+  quantitativos declarados (concreto, fôrma e aço por bitola) por pavimento e por tipo de elemento,
+  taxas kg/m³, relatório HTML/PDF e CSV.
+- **Conferência do aço**: por bitola, o aço declarado pelo Eberick × a massa das barras 3D medida na
+  diretriz de cada barra, com os 10% de perdas que o Eberick soma nos quantitativos.
+- **Armaduras corrigidas**: massa calculada pelo comprimento real da barra (o Eberick grava
+  `BarLength = 0`), elemento hospedeiro pelo nome da barra ("V12 - Inferior"), função da barra e
+  tabela de dobra (posições N1, N2… por elemento).
+- **Painel de propriedades** com cartão do Eberick (status, seção, concreto, cobrimento, taxa)
+  e grupos de propriedades em ordem lógica.
+- **Aba "Armaduras 3D"**: estúdio dedicado às armaduras, com aço PBR, oclusão de ambiente (GTAO),
+  antisserrilhado SMAA, concreto translúcido, cores por bitola, função, elemento, pavimento ou origem
+  do comprimento, filtros, planos de corte, medição, captura PNG e tabela de aço em CSV.
+- **Aba "Babylon.js"**: renderização no estilo do Babylon.js Sandbox, com céu, estúdio ou noite,
+  reflexos de ambiente, sombras, SSAO2, ACES, exportação GLB e o Inspector do Babylon.js.
+
+## Versão anterior (v0.3)
 
 ### Novidades da v0.3: rastreabilidade e armaduras
 
@@ -96,6 +119,7 @@ avisar na primeira execução: clique em **Mais informações → Executar assim
 | three | 0.187.0 | MIT |
 | React | 19 | MIT |
 | Electron | 45.7.0 | MIT |
+| Babylon.js (core, materials, serializers, inspector) | 8.56 | Apache-2.0 |
 
 ## Próximas fases
 
