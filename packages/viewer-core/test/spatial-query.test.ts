@@ -33,3 +33,11 @@ describe("searchTree", () => {
     expect(searchTree(tree, "p", 2)).toHaveLength(2);
   });
 });
+
+import { descendantIds } from "../src/spatial";
+describe("descendantIds", () => {
+  it("lista todos os elementos abaixo de um nó, sem o próprio nó", () => {
+    expect(descendantIds(tree[0]!.children[0]!)).toEqual([10, 11, 12]);
+    expect(descendantIds(tree[0]!)).toEqual([2, 10, 11, 12, 3, 20, 21]);
+  });
+});

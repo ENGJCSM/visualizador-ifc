@@ -7,4 +7,15 @@ export const fmtValue = (v: unknown): string => {
   return String(v);
 };
 
-export const classLabel = (c: string | null) => (c ? c.replace(/^IFC/, "") : "—");
+const SPATIAL_PT: Record<string, string> = {
+  IFCPROJECT: "Projeto",
+  IFCSITE: "Terreno",
+  IFCBUILDING: "Edifício",
+  IFCBUILDINGSTOREY: "Pavimento",
+  IFCSPACE: "Ambiente",
+};
+
+export const classLabel = (c: string | null) => (c ? SPATIAL_PT[c] ?? c.replace(/^IFC/, "") : "—");
+
+/** Número com casas decimais fixas (ex.: cotas e alturas em metros). */
+export const fmtFixed = (v: number, digits = 2) => v.toLocaleString("pt-BR", { minimumFractionDigits: digits, maximumFractionDigits: digits });

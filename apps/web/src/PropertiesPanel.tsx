@@ -8,7 +8,7 @@ interface Props {
 }
 
 export function PropertiesPanel({ props, onExport, onIsolate }: Props) {
-  if (!props) return <p className="muted">Dê um duplo clique em um elemento do modelo.</p>;
+  if (!props) return <p className="muted">Clique em um elemento do modelo.</p>;
   return (
     <div className="props">
       <p className="element-title">

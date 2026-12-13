@@ -92,3 +92,22 @@ export function searchTree(nodes: readonly SpatialNode[], query: string, limit =
   walk(nodes);
   return out;
 }
+
+/** Todos os localIds abaixo de um nó (sem o próprio nó), em pré-ordem. */
+export function descendantIds(node: SpatialNode, out: number[] = []): number[] {
+  for (const c of node.children) {
+    if (c.localId !== null) out.push(c.localId);
+    descendantIds(c, out);
+  }
+  return out;
+}
+
+/** Procura um nó pelo localId. */
+export function findNode(nodes: readonly SpatialNode[], localId: number): SpatialNode | null {
+  for (const n of nodes) {
+    if (n.localId === localId) return n;
+    const hit = findNode(n.children, localId);
+    if (hit) return hit;
+  }
+  return null;
+}

@@ -1,10 +1,13 @@
 import * as OBC from "@thatopen/components";
+import * as OBF from "@thatopen/components-front";
 import type * as FRAGS from "@thatopen/fragments";
 import * as THREE from "three";
 import { flattenItemData, type ElementProperties } from "./properties";
 import { collectLocalIds, normalizeSpatialTree, type SpatialNode } from "./spatial";
 import { cacheKeyFor, type ModelCache } from "./cache";
 import { buildPropertiesTable, toCsv } from "./table";
+import { aggregateByClass, buildStoreyTable, parseUnits, type ClassSummary, type ProjectUnits, type StoreyRow } from "./reports";
+import { descendantIds } from "./spatial";
 
 export interface ViewerOptions {
   /** URL do worker do Fragments (ex.: `import url from "@thatopen/fragments/worker?url"`). */
@@ -27,12 +30,8 @@ export interface LoadedModel {
   fromCache: boolean;
 }
 
-const SELECTION_STYLE: FRAGS.MaterialDefinition = {
-  color: new THREE.Color("#ff8a00"),
-  renderedFaces: 1 as FRAGS.RenderedFaces, // RenderedFaces.TWO
-  opacity: 1,
-  transparent: false,
-};
+
+const SELECT = "select";
 
 const PROPERTY_QUERY: Partial<FRAGS.ItemsDataConfig> = {
   attributesDefault: true,
@@ -49,24 +48,46 @@ const PROPERTY_QUERY: Partial<FRAGS.ItemsDataConfig> = {
  */
 export class IfcViewer {
   readonly components = new OBC.Components();
-  private world?: OBC.SimpleWorld<OBC.SimpleScene, OBC.OrthoPerspectiveCamera, OBC.SimpleRenderer>;
+  private world?: OBC.SimpleWorld<OBC.SimpleScene, OBC.OrthoPerspectiveCamera, OBF.PostproductionRenderer>;
   private fragments!: OBC.FragmentsManager;
   private loader!: OBC.IfcLoader;
+  private highlighter!: OBF.Highlighter;
   private selection: Selection | null = null;
   private readonly selectListeners = new Set<(s: Selection | null) => void>();
 
   async init(container: HTMLElement, options: ViewerOptions): Promise<void> {
     const worlds = this.components.get(OBC.Worlds);
-    const world = worlds.create<OBC.SimpleScene, OBC.OrthoPerspectiveCamera, OBC.SimpleRenderer>();
+    const world = worlds.create<OBC.SimpleScene, OBC.OrthoPerspectiveCamera, OBF.PostproductionRenderer>();
     world.scene = new OBC.SimpleScene(this.components);
     world.scene.setup();
-    world.scene.three.background = new THREE.Color("#1e2329");
-    world.renderer = new OBC.SimpleRenderer(this.components, container);
+    world.scene.three.background = new THREE.Color("#1b2026");
+    // Luz de céu/solo: dá leitura de volume às faces sem depender só da luz direcional.
+    world.scene.three.add(new THREE.HemisphereLight(0xf2f5ff, 0x3a3328, 0.9));
+    world.renderer = new OBF.PostproductionRenderer(this.components, container, { antialias: true, alpha: false });
+    const gl = world.renderer.three;
+    gl.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    gl.outputColorSpace = THREE.SRGBColorSpace;
     world.camera = new OBC.OrthoPerspectiveCamera(this.components);
     await world.camera.controls.setLookAt(20, 20, 20, 0, 0, 0);
     this.components.init();
-    this.components.get(OBC.Grids).create(world);
+    const grid = this.components.get(OBC.Grids).create(world);
+    grid.config.color = new THREE.Color("#3a424c");
+    grid.config.primarySize = 1;
+    grid.config.secondarySize = 10;
+    grid.fade = true;
     this.world = world;
+
+    // Pós-processamento: contornos das arestas, oclusão de ambiente (sombras de contato) e
+    // antisserrilhamento. Durante a navegação ele é suspenso para manter a fluidez.
+    const pp = world.renderer.postproduction;
+    pp.enabled = true;
+    pp.style = OBF.PostproductionAspect.COLOR_PEN_SHADOWS;
+    pp.smaaEnabled = true;
+    pp.outlinesEnabled = true;
+    world.renderer.turnOffOnManualMode = true;
+    // A grade de referência fica fora dos contornos e da oclusão.
+    pp.excludedObjectsEnabled = true;
+    pp.excludedObjectsPass.addExcludedMaterial(grid.material);
 
     this.fragments = this.components.get(OBC.FragmentsManager);
     this.fragments.init(options.fragmentsWorkerUrl);
@@ -83,7 +104,7 @@ export class IfcViewer {
       wasm: { path: options.wasmPath, absolute: true },
     });
 
-    container.addEventListener("dblclick", (ev) => void this.pickAt(ev));
+    this.setupSelection(world);
   }
 
   /**
@@ -160,8 +181,8 @@ export class IfcViewer {
     await this.fitToBox(await this.requireModel(modelId).getMergedBox(localIds));
   }
 
-  /** Propriedades de vários elementos como CSV (Excel em português), em lotes para não travar. */
-  async exportPropertiesCsv(modelId: string, localIds: number[], onProgress?: (done: number) => void): Promise<string> {
+  /** Propriedades completas de vários elementos, em lotes (com progresso). */
+  async getManyProperties(modelId: string, localIds: number[], onProgress?: (done: number) => void): Promise<ElementProperties[]> {
     const elements: ElementProperties[] = [];
     const BATCH = 500;
     for (let i = 0; i < localIds.length; i += BATCH) {
@@ -169,7 +190,64 @@ export class IfcViewer {
       for (const d of data) elements.push(flattenItemData(d as Record<string, unknown>));
       onProgress?.(Math.min(i + BATCH, localIds.length));
     }
-    return toCsv(buildPropertiesTable(elements));
+    return elements;
+  }
+
+  /** Unidades de comprimento, área e volume declaradas no IFC. */
+  async getUnits(modelId: string): Promise<ProjectUnits> {
+    const model = this.requireModel(modelId);
+    const found = await model.getItemsOfCategories([/^IFCSIUNIT$/, /^IFCCONVERSIONBASEDUNIT$/]);
+    const ids = Object.values(found).flat();
+    const data = ids.length ? await model.getItemsData(ids, { attributesDefault: true, relationsDefault: { attributes: false, relations: false } }) : [];
+    return parseUnits(data as Record<string, unknown>[]);
+  }
+
+  /** Pavimentos com designação, cota, altura piso a piso e número de elementos. */
+  async getStoreys(modelId: string, tree: SpatialNode[], units: ProjectUnits): Promise<StoreyRow[]> {
+    const model = this.requireModel(modelId);
+    const ids = (await model.getItemsOfCategories([/^IFCBUILDINGSTOREY$/])).IFCBUILDINGSTOREY ?? [];
+    if (ids.length === 0) return [];
+    const data = await model.getItemsData(ids, { attributesDefault: true, relationsDefault: { attributes: false, relations: false } });
+    const get = (d: Record<string, unknown>, k: string) => {
+      const v = d[k] as { value?: unknown } | undefined;
+      return v && typeof v === "object" ? v.value : undefined;
+    };
+    const counts = new Map<number, number>();
+    const walk = (nodes: SpatialNode[]) => {
+      for (const node of nodes) {
+        if (node.category === "IFCBUILDINGSTOREY" && node.localId !== null) counts.set(node.localId, descendantIds(node).length);
+        walk(node.children);
+      }
+    };
+    walk(tree);
+    const raw = data.map((d, i) => {
+      const r = d as Record<string, unknown>;
+      const name = String(get(r, "Name") ?? get(r, "LongName") ?? `Pavimento ${ids[i]}`);
+      const long = get(r, "LongName");
+      const elev = get(r, "Elevation");
+      return {
+        localId: ids[i]!,
+        name: typeof long === "string" && long && long !== name ? `${name} (${long})` : name,
+        elevation: typeof elev === "number" ? elev : null,
+      };
+    });
+    return buildStoreyTable(raw, counts, units.length.toSI);
+  }
+
+  /** Quantitativos por classe (volume, área, comprimento) de todos os elementos indicados. */
+  async getClassSummary(modelId: string, localIds: number[], units: ProjectUnits, onProgress?: (done: number) => void): Promise<ClassSummary[]> {
+    return aggregateByClass(await this.getManyProperties(modelId, localIds, onProgress), units);
+  }
+
+  /** Propriedades de vários elementos como CSV (Excel em português), em lotes para não travar. */
+  async exportPropertiesCsv(modelId: string, localIds: number[], onProgress?: (done: number) => void): Promise<string> {
+    return toCsv(buildPropertiesTable(await this.getManyProperties(modelId, localIds, onProgress)));
+  }
+
+
+  /** Acesso direto ao modelo (diagnóstico e relatórios). */
+  model(modelId: string): FRAGS.FragmentsModel {
+    return this.requireModel(modelId);
   }
 
   /** Árvore Projeto → Terreno → Edifício → Pavimento → Elementos, com nomes. */
@@ -199,17 +277,30 @@ export class IfcViewer {
     return flattenItemData((data ?? {}) as Record<string, unknown>);
   }
 
+  /** Seleciona um elemento por código (árvore, busca). `null` limpa a seleção. */
   async select(sel: Selection | null): Promise<void> {
-    await this.fragments.resetHighlight();
-    this.selection = sel;
-    if (sel) await this.fragments.highlight(SELECTION_STYLE, { [sel.modelId]: new Set([sel.localId]) });
-    await this.fragments.core.update(true);
-    this.selectListeners.forEach((fn) => fn(sel));
+    if (!sel) {
+      await this.highlighter.clear(SELECT);
+      return;
+    }
+    await this.highlighter.highlightByID(SELECT, { [sel.modelId]: new Set([sel.localId]) }, true, false);
   }
 
   onSelect(fn: (s: Selection | null) => void): () => void {
     this.selectListeners.add(fn);
     return () => this.selectListeners.delete(fn);
+  }
+
+  /** Quantidade total de elementos selecionados (Ctrl+clique soma à seleção). */
+  get selectionCount(): number {
+    return Object.values(this.highlighter.selection[SELECT] ?? {}).reduce((n, ids) => n + ids.size, 0);
+  }
+
+  /** Todos os elementos selecionados, por modelo. */
+  get selectionMap(): Record<string, number[]> {
+    const out: Record<string, number[]> = {};
+    for (const [id, ids] of Object.entries(this.highlighter.selection[SELECT] ?? {})) out[id] = [...ids];
+    return out;
   }
 
   get currentSelection(): Selection | null {
@@ -221,14 +312,48 @@ export class IfcViewer {
     this.components.dispose();
   }
 
-  private async pickAt(ev: MouseEvent): Promise<void> {
-    const world = this.world;
-    if (!world) return;
-    const dom = world.renderer!.three.domElement;
-    const rect = dom.getBoundingClientRect();
-    const mouse = new THREE.Vector2(ev.clientX - rect.left, ev.clientY - rect.top);
-    const hit = await this.fragments.raycast({ camera: world.camera.three, mouse, dom });
-    await this.select(hit ? { modelId: hit.fragments.modelId, localId: hit.localId } : null);
+  /**
+   * Seleção com as ferramentas de precisão do That Open: o raio parte exatamente do pixel do
+   * cursor (com correção de escala da tela), clique simples seleciona, Ctrl+clique acumula,
+   * Esc limpa, e um realce suave mostra o elemento sob o cursor antes do clique.
+   */
+  private setupSelection(world: OBC.World): void {
+    const hl = this.components.get(OBF.Highlighter);
+    hl.setup({
+      world,
+      selectName: SELECT,
+      selectMaterialDefinition: {
+        color: new THREE.Color("#ff8a00"),
+        opacity: 1,
+        transparent: false,
+        renderedFaces: 0 as FRAGS.RenderedFaces,
+      },
+    });
+    hl.multiple = "ctrlKey";
+    hl.zoomToSelection = false;
+    hl.mouseMoveThreshold = 4; // pixels: arrastar para orbitar não conta como clique
+    hl.events[SELECT]!.onHighlight.add((map) => this.emitSelection(map));
+    hl.events[SELECT]!.onClear.add(() => this.emitSelection({}));
+    this.highlighter = hl;
+
+    const hover = this.components.get(OBF.Hoverer);
+    hover.world = world;
+    hover.enabled = true;
+    hover.material = new THREE.MeshBasicMaterial({ color: 0x4fc3f7, transparent: true, opacity: 0.35, depthTest: false });
+
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") void hl.clear(SELECT);
+    });
+  }
+
+  private emitSelection(map: OBC.ModelIdMap): void {
+    let sel: Selection | null = null;
+    for (const [modelId, ids] of Object.entries(map)) {
+      const last = [...ids].at(-1);
+      if (last !== undefined) sel = { modelId, localId: last };
+    }
+    this.selection = sel;
+    this.selectListeners.forEach((fn) => fn(sel));
   }
 
   private async fitToBox(box: THREE.Box3): Promise<void> {

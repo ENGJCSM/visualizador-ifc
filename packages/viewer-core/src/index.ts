@@ -1,6 +1,6 @@
 export { IfcViewer } from "./viewer";
 export type { ViewerOptions, Selection, LoadedModel } from "./viewer";
-export { normalizeSpatialTree, collectLocalIds, categoriesFromTree, searchTree } from "./spatial";
+export { normalizeSpatialTree, collectLocalIds, categoriesFromTree, searchTree, descendantIds, findNode } from "./spatial";
 export type { SpatialNode, RawSpatialItem, CategoryGroup } from "./spatial";
 export { OpfsModelCache, cacheKeyFor, CACHE_FORMAT } from "./cache";
 export type { ModelCache, FileIdentity } from "./cache";
@@ -10,3 +10,7 @@ export { flattenItemData } from "./properties";
 export type { ElementProperties, PropertyGroup, PropertyRow } from "./properties";
 export { boxesOverlap, findCandidatePairs } from "./clash/broadphase";
 export type { ClashBox, Vec3 } from "./clash/broadphase";
+export { parseUnits, buildStoreyTable, aggregateByClass, svgBarChart } from "./reports";
+export type { ProjectUnits, UnitInfo, StoreyRow, RawStorey, ClassSummary, MeasureTotal, BarDatum, BarChartOptions } from "./reports";
+export { buildReportHtml } from "./report-html";
+export type { ReportInput } from "./report-html";

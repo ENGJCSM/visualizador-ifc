@@ -5,12 +5,15 @@ com foco em **cortes, medições, propriedades BIM e detecção de conflitos**.
 
 > Proposta de arquitetura e plano de MVP: ver [docs/arquitetura.md](docs/arquitetura.md).
 
-## Estado atual (Fases F0 e F1)
+## Estado atual (v0.2)
 
 - Abre arquivos `.ifc` localmente (nada é enviado a servidores), por botão ou arrastando o arquivo.
 - Navegação 3D (órbita, zoom, deslocamento) e grade de referência.
 - Árvore espacial com nomes: Projeto → Terreno → Edifício → Pavimento.
-- Seleção por duplo clique no modelo ou por clique na árvore, com destaque em laranja.
+- Seleção precisa por clique simples (raio exatamente no pixel do cursor), pré-seleção ao passar o mouse, Ctrl+clique para somar, Esc para limpar.
+- Renderização com contornos de arestas, oclusão de ambiente, antisserrilhamento e luz de céu.
+- **Pavimentos**: designação, cota (atributo `Elevation`) e altura piso a piso, com isolamento por pavimento.
+- **Relatórios** na tela e em arquivo: HTML autocontido (imprime em PDF) com gráficos, quantitativos por classe (volume, área, comprimento, com a origem de cada número) e CSVs.
 - Painel de propriedades: atributos, conjuntos de propriedades (Psets) e quantidades (Qtos).
 - Fase larga da detecção de conflitos (`findCandidatePairs`), testada contra força bruta.
 - Casca desktop em Electron que reaproveita 100% do build web.
