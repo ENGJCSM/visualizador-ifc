@@ -2,12 +2,15 @@ import * as OBC from "@thatopen/components";
 import * as OBF from "@thatopen/components-front";
 import type * as FRAGS from "@thatopen/fragments";
 import * as THREE from "three";
+import * as WEBIFC from "web-ifc";
 import { flattenItemData, type ElementProperties } from "./properties";
 import { collectLocalIds, normalizeSpatialTree, type SpatialNode } from "./spatial";
 import { cacheKeyFor, type ModelCache } from "./cache";
 import { buildPropertiesTable, toCsv } from "./table";
 import { aggregateByClass, buildStoreyTable, parseUnits, type ClassSummary, type ProjectUnits, type StoreyRow } from "./reports";
 import { descendantIds } from "./spatial";
+import { disciplineOf, loadBearingFrom, materialsFrom, storeyIndex, type TraceRecord } from "./traceability";
+import { inferHosts, rebarDesignation, type RebarRecord } from "./rebar";
 
 export interface ViewerOptions {
   /** URL do worker do Fragments (ex.: `import url from "@thatopen/fragments/worker?url"`). */
@@ -33,6 +36,24 @@ export interface LoadedModel {
 
 const SELECT = "select";
 
+/** Cadeia de materiais do IFC: conjuntos de camadas, perfis, constituintes e listas. */
+const MATERIAL_RELATIONS: Record<string, { attributes: boolean; relations: boolean }> = Object.fromEntries(
+  ["HasAssociations", "RelatingMaterial", "ForLayerSet", "MaterialLayers", "ForProfileSet", "MaterialProfiles", "MaterialConstituents", "Materials", "Material"].map((k) => [k, { attributes: true, relations: true }]),
+);
+
+const TRACE_QUERY: Partial<FRAGS.ItemsDataConfig> = {
+  attributesDefault: true,
+  relations: {
+    ...MATERIAL_RELATIONS,
+    IsDefinedBy: { attributes: true, relations: true },
+    DefinesOcurrence: { attributes: false, relations: false },
+  },
+  relationsDefault: { attributes: false, relations: false },
+};
+
+/** Classes que podem hospedar armaduras. */
+const HOST_CLASSES = [/^IFCBEAM/, /^IFCCOLUMN/, /^IFCSLAB/, /^IFCWALL/, /^IFCFOOTING$/, /^IFCPILE$/, /^IFCMEMBER/, /^IFCPLATE/, /^IFCSTAIR/, /^IFCROOF$/, /^IFCRAMP/];
+
 const PROPERTY_QUERY: Partial<FRAGS.ItemsDataConfig> = {
   attributesDefault: true,
   relations: {
@@ -53,6 +74,8 @@ export class IfcViewer {
   private loader!: OBC.IfcLoader;
   private highlighter!: OBF.Highlighter;
   private selection: Selection | null = null;
+  private wasmPath = "";
+  private rebarApi: WEBIFC.IfcAPI | null = null;
   private readonly selectListeners = new Set<(s: Selection | null) => void>();
 
   async init(container: HTMLElement, options: ViewerOptions): Promise<void> {
@@ -98,6 +121,7 @@ export class IfcViewer {
       this.fragments.core.update(true);
     });
 
+    this.wasmPath = options.wasmPath;
     this.loader = this.components.get(OBC.IfcLoader);
     await this.loader.setup({
       autoSetWasm: false,
@@ -147,25 +171,41 @@ export class IfcViewer {
     await this.fitToBox(model.box);
   }
 
+  /**
+   * O traço de contorno (pen) do pós-processamento desenha as arestas de todos os elementos,
+   * inclusive os ocultos. Enquanto houver algo oculto, usamos cor + sombras sem o traço.
+   */
+  private setPartialView(partial: boolean): void {
+    const pp = this.world?.renderer?.postproduction;
+    if (!pp) return;
+    const style = partial ? OBF.PostproductionAspect.COLOR_SHADOWS : OBF.PostproductionAspect.COLOR_PEN_SHADOWS;
+    if (pp.style !== style) pp.style = style;
+  }
+
   async setModelVisible(modelId: string, visible: boolean): Promise<void> {
+    if (!visible) this.setPartialView(true);
     await this.requireModel(modelId).setVisible(undefined, visible);
     await this.fragments.core.update(true);
   }
 
   async setItemsVisible(modelId: string, localIds: number[], visible: boolean): Promise<void> {
+    if (!visible) this.setPartialView(true);
     await this.requireModel(modelId).setVisible(localIds, visible);
     await this.fragments.core.update(true);
   }
 
   /** Mostra apenas os elementos indicados (útil quando outros elementos os escondem). */
   async isolate(modelId: string, localIds: number[]): Promise<void> {
+    this.setPartialView(true);
     await this.components.get(OBC.Hider).isolate({ [modelId]: new Set(localIds) });
     await this.fragments.core.update(true);
   }
 
-  /** Torna todos os elementos de todos os modelos visíveis novamente. */
+  /** Torna todos os elementos de todos os modelos visíveis novamente e remove cores temporárias. */
   async showAll(): Promise<void> {
     await this.components.get(OBC.Hider).set(true);
+    this.setPartialView(false);
+    await this.fragments.resetHighlight();
     await this.fragments.core.update(true);
   }
 
@@ -237,6 +277,225 @@ export class IfcViewer {
   /** Quantitativos por classe (volume, área, comprimento) de todos os elementos indicados. */
   async getClassSummary(modelId: string, localIds: number[], units: ProjectUnits, onProgress?: (done: number) => void): Promise<ClassSummary[]> {
     return aggregateByClass(await this.getManyProperties(modelId, localIds, onProgress), units);
+  }
+
+  /**
+   * Rastreabilidade de cada elemento: identificadores, tipo, materiais associados, pavimento e
+   * disciplina (com o critério usado). Também devolve as propriedades já lidas.
+   */
+  async getTraceability(
+    modelId: string,
+    localIds: number[],
+    tree: SpatialNode[],
+    onProgress?: (done: number) => void,
+  ): Promise<Array<TraceRecord & { props: ElementProperties }>> {
+    const model = this.requireModel(modelId);
+    const storeys = storeyIndex(tree);
+    const out: Array<TraceRecord & { props: ElementProperties }> = [];
+    const BATCH = 400;
+    const str = (v: unknown) => (typeof v === "string" && v ? v : null);
+    const typeOf = new Map<number, number>(); // elemento -> objeto de tipo
+    for (let i = 0; i < localIds.length; i += BATCH) {
+      const ids = localIds.slice(i, i + BATCH);
+      const data = await model.getItemsData(ids, TRACE_QUERY);
+      data.forEach((d, j) => {
+        const raw = d as Record<string, unknown>;
+        const props = flattenItemData(raw);
+        const attr = (k: string) => (props.groups[0]!.properties.find((p) => p.name === k)?.value ?? null);
+        const defs = Array.isArray(raw.IsDefinedBy) ? (raw.IsDefinedBy as Record<string, unknown>[]) : [];
+        const type = defs.find((x) => /TYPE$|STYLE$/.test(String((x._category as { value?: unknown } | undefined)?.value ?? "")));
+        const typeName = type ? str((type.Name as { value?: unknown } | undefined)?.value) : null;
+        const objectType = str(attr("ObjectType"));
+        const { discipline, criterion } = disciplineOf(props.category, `${props.name ?? ""} ${objectType ?? ""} ${typeName ?? ""}`, loadBearingFrom(props.groups));
+        const id = ids[j]!;
+        const typeId = (type?._localId as { value?: unknown } | undefined)?.value;
+        if (typeof typeId === "number") typeOf.set(id, typeId);
+        const own = materialsFrom(raw);
+        out.push({
+          localId: id,
+          guid: props.guid,
+          tag: str(attr("Tag")),
+          category: props.category,
+          name: props.name,
+          objectType,
+          typeName,
+          materials: own,
+          materialSource: own.length ? "elemento" : "nenhum",
+          storey: storeys.get(id)?.name ?? null,
+          discipline,
+          criterion,
+          props,
+        });
+      });
+      onProgress?.(Math.min(i + BATCH, localIds.length));
+    }
+    // Material herdado do tipo (IfcRelDefinesByType → tipo → IfcRelAssociatesMaterial), como o IFC prevê.
+    const missing = out.filter((r) => !r.materials.length && typeOf.has(r.localId));
+    const typeIds = [...new Set(missing.map((r) => typeOf.get(r.localId)!))];
+    if (typeIds.length) {
+      const typeData = await model.getItemsData(typeIds, {
+        attributesDefault: true,
+        relations: MATERIAL_RELATIONS,
+        relationsDefault: { attributes: false, relations: false },
+      });
+      const typeMats = new Map(typeIds.map((t, k) => [t, materialsFrom(typeData[k] as Record<string, unknown>)]));
+      for (const r of missing) {
+        const m = typeMats.get(typeOf.get(r.localId)!) ?? [];
+        if (m.length) {
+          r.materials = m;
+          r.materialSource = "tipo";
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Lê do próprio arquivo IFC, com o web-ifc, os parâmetros geométricos de cada armadura:
+   * raio do IfcSweptDiskSolid (ou NominalDiameter) e BarLength, quando existirem.
+   * Valores na unidade do arquivo; a conversão é feita por quem chama.
+   */
+  async readRebarParameters(bytes: Uint8Array): Promise<Map<string, { radius: number | null; radiusSource: string; barLength: number | null }>> {
+    // Instância própria do web-ifc: a do IfcLoader é liberada após cada conversão.
+    if (!this.rebarApi) {
+      const api = new WEBIFC.IfcAPI();
+      api.SetWasmPath(this.wasmPath, true);
+      await api.Init();
+      this.rebarApi = api;
+    }
+    const api = this.rebarApi;
+    const mid = api.OpenModel(bytes, { COORDINATE_TO_ORIGIN: false });
+    const out = new Map<string, { radius: number | null; radiusSource: string; barLength: number | null }>();
+    try {
+      const ref = (v: unknown): number | null => (v && typeof v === "object" && "value" in v && typeof (v as { value: unknown }).value === "number" ? ((v as { value: number }).value) : null);
+      const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+      const radiusOfItem = (id: number, depth: number): number | null => {
+        if (depth > 6) return null;
+        const l = api.GetLine(mid, id, false) as Record<string, unknown> & { type: number };
+        if (l.type === WEBIFC.IFCSWEPTDISKSOLID || l.type === WEBIFC.IFCSWEPTDISKSOLIDPOLYGONAL) return ref(l.Radius);
+        if (l.type === WEBIFC.IFCMAPPEDITEM) {
+          const map = ref(l.MappingSource);
+          const repId = map !== null ? ref((api.GetLine(mid, map, false) as Record<string, unknown>).MappedRepresentation) : null;
+          return repId !== null ? radiusOfRep(repId, depth + 1) : null;
+        }
+        if (l.type === WEBIFC.IFCBOOLEANRESULT || l.type === WEBIFC.IFCBOOLEANCLIPPINGRESULT) {
+          const first = ref(l.FirstOperand);
+          return first !== null ? radiusOfItem(first, depth + 1) : null;
+        }
+        return null;
+      };
+      const radiusOfRep = (repId: number, depth: number): number | null => {
+        const rep = api.GetLine(mid, repId, false) as Record<string, unknown>;
+        for (const it of list(rep.Items)) {
+          const id = ref(it);
+          const r = id !== null ? radiusOfItem(id, depth) : null;
+          if (r !== null) return r;
+        }
+        return null;
+      };
+      const ids = api.GetLineIDsWithType(mid, WEBIFC.IFCREINFORCINGBAR, true);
+      for (let i = 0; i < ids.size(); i++) {
+        const bar = api.GetLine(mid, ids.get(i), false) as Record<string, unknown>;
+        const guid = (bar.GlobalId as { value?: string } | undefined)?.value;
+        if (!guid) continue;
+        const nominal = ref(bar.NominalDiameter);
+        let radius: number | null = nominal !== null ? nominal / 2 : null;
+        let radiusSource = nominal !== null ? "atributo NominalDiameter" : "não informado";
+        if (radius === null) {
+          const shape = ref(bar.Representation);
+          if (shape !== null) {
+            for (const r of list((api.GetLine(mid, shape, false) as Record<string, unknown>).Representations)) {
+              const id = ref(r);
+              radius = id !== null ? radiusOfRep(id, 0) : null;
+              if (radius !== null) {
+                radiusSource = "IfcSweptDiskSolid.Radius (geometria)";
+                break;
+              }
+            }
+          }
+        }
+        out.set(guid, { radius, radiusSource, barLength: ref(bar.BarLength) });
+      }
+    } finally {
+      api.CloseModel(mid);
+    }
+    return out;
+  }
+
+  /**
+   * Análise completa das armaduras: designação, raio, comprimento, pavimento, material e
+   * hospedeiro (inferido geometricamente pelas caixas envolventes, em metros).
+   */
+  async getRebarRecords(
+    modelId: string,
+    file: Blob,
+    traces: ReadonlyArray<TraceRecord & { props: ElementProperties }>,
+    lengthToSI: number,
+  ): Promise<RebarRecord[]> {
+    const model = this.requireModel(modelId);
+    const bars = traces.filter((t) => t.category === "IFCREINFORCINGBAR");
+    if (bars.length === 0) return [];
+    const params = await this.readRebarParameters(new Uint8Array(await file.arrayBuffer()));
+    const hostTraces = traces.filter((t) => t.category && HOST_CLASSES.some((re) => re.test(t.category!)));
+    const [barBoxes, hostBoxes] = await Promise.all([
+      model.getBoxes(bars.map((b) => b.localId)),
+      hostTraces.length ? model.getBoxes(hostTraces.map((h) => h.localId)) : Promise.resolve([] as THREE.Box3[]),
+    ]);
+    const hosts = inferHosts(
+      bars.map((b, i) => ({ localId: b.localId, box: barBoxes[i]! })).filter((b) => b.box && !b.box.isEmpty()),
+      hostTraces.map((h, i) => ({ localId: h.localId, box: hostBoxes[i]! })).filter((h) => h.box && !h.box.isEmpty()),
+    );
+    const byId = new Map(traces.map((t) => [t.localId, t]));
+    const label = (t: TraceRecord) => `${(t.name ?? t.category ?? "").split(":").slice(-2).join(":").trim()} · #${t.tag ?? t.localId}`;
+    return bars.map((b) => {
+      const p = b.guid ? params.get(b.guid) : undefined;
+      const lenProp = b.props.groups
+        .filter((g) => g.kind !== "attributes")
+        .flatMap((g) => g.properties.map((x) => ({ ...x, g: g.name })))
+        .find((x) => typeof x.value === "number" && /length|longitud|comprimento/i.test(x.name) && /LENGTH|LengthValue/i.test(x.type ?? ""));
+      const lengthM = p?.barLength != null ? p.barLength * lengthToSI : lenProp ? (lenProp.value as number) * lengthToSI : null;
+      const h = hosts.get(b.localId);
+      const host = h?.host != null ? byId.get(h.host) : undefined;
+      return {
+        localId: b.localId,
+        guid: b.guid,
+        tag: b.tag,
+        designation: rebarDesignation(b.objectType ?? b.typeName, b.name),
+        radiusM: p?.radius != null ? p.radius * lengthToSI : null,
+        radiusSource: p?.radiusSource ?? "não informado",
+        lengthM,
+        lengthSource: p?.barLength != null ? "atributo BarLength" : lenProp ? `${lenProp.g}.${lenProp.name}` : "não informado",
+        storey: b.storey,
+        material: b.materials[0] ?? null,
+        hostLabel: host ? label(host) : null,
+        hostCategory: host?.category ?? null,
+        hostGuid: host?.guid ?? null,
+        hostConfidence: h?.confidence ?? "nenhum",
+      };
+    });
+  }
+
+  /** Pinta grupos de elementos com cores próprias (ex.: armaduras por diâmetro). */
+  async colorize(modelId: string, groups: Array<{ localIds: number[]; color: string; opacity?: number }>): Promise<void> {
+    for (const g of groups) {
+      const op = g.opacity ?? 1;
+      await this.fragments.highlight(
+        { color: new THREE.Color(g.color), opacity: op, transparent: op < 1, renderedFaces: 1 as FRAGS.RenderedFaces },
+        { [modelId]: new Set(g.localIds) },
+      );
+    }
+    await this.fragments.core.update(true);
+  }
+
+  /** Mostra só estes elementos (de um modelo), sem mexer na seleção. */
+  async isolateMany(modelId: string, localIds: number[]): Promise<void> {
+    await this.isolate(modelId, localIds);
+  }
+
+  /** Remove cores aplicadas por colorize(). */
+  async resetColors(): Promise<void> {
+    await this.fragments.resetHighlight();
+    await this.fragments.core.update(true);
   }
 
   /** Propriedades de vários elementos como CSV (Excel em português), em lotes para não travar. */

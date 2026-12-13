@@ -17,6 +17,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ClassesPanel } from "./ClassesPanel";
 import { ReportView } from "./ReportView";
 import { StoreysPanel } from "./StoreysPanel";
+import { RebarPanel } from "./RebarPanel";
+import { TracePanel } from "./TracePanel";
+import { forgetAnalysis } from "./analysis";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { SearchPanel } from "./SearchPanel";
 import { SpatialTree } from "./SpatialTree";
@@ -24,7 +27,7 @@ import { downloadText } from "./download";
 import { fmtNumber } from "./format";
 
 type Status = { kind: "idle" | "loading" | "ready" | "error"; text: string };
-type Tab = "estrutura" | "classes" | "pavimentos";
+type Tab = "estrutura" | "classes" | "pavimentos" | "armaduras";
 
 export interface ModelState extends LoadedModel {
   tree: SpatialNode[];
@@ -33,6 +36,8 @@ export interface ModelState extends LoadedModel {
   hidden: Set<string>;
   units: ProjectUnits;
   storeys: StoreyRow[];
+  /** O arquivo original (lido de novo só para análises que precisam do IFC bruto). */
+  file: File;
 }
 
 const cache = new OpfsModelCache();
@@ -102,7 +107,7 @@ export function App() {
         const tree = await viewer.getSpatialTree(model.id);
         const units = await viewer.getUnits(model.id);
         const storeys = await viewer.getStoreys(model.id, tree, units);
-        setModels((m) => [...m, { ...model, tree, categories: categoriesFromTree(tree), visible: true, hidden: new Set(), units, storeys }]);
+        setModels((m) => [...m, { ...model, tree, categories: categoriesFromTree(tree), visible: true, hidden: new Set(), units, storeys, file }]);
         const mb = fmtNumber(file.size / 1024 / 1024, 1);
         const how = model.fromCache ? "do cache local" : "convertido";
         setStatus({ kind: "ready", text: `${file.name}: ${mb} MB, ${how} em ${fmtNumber(model.loadMs / 1000, 1)} s` });
@@ -136,6 +141,7 @@ export function App() {
 
   const removeModel = async (m: ModelState) => {
     await viewerRef.current?.removeModel(m.id);
+    forgetAnalysis(m.id);
     setModels((list) => list.filter((x) => x.id !== m.id));
   };
 
@@ -188,6 +194,7 @@ export function App() {
           onClick={() => {
             void viewerRef.current?.showAll();
             setModels((list) => list.map((m) => ({ ...m, visible: true, hidden: new Set() })));
+            setStatus({ kind: "idle", text: "Todos os elementos visíveis." });
           }}
         >
           Mostrar tudo
@@ -208,6 +215,7 @@ export function App() {
               <button className={tab === "estrutura" ? "active" : ""} onClick={() => setTab("estrutura")}>Estrutura</button>
               <button className={tab === "classes" ? "active" : ""} onClick={() => setTab("classes")}>Classes</button>
               <button className={tab === "pavimentos" ? "active" : ""} onClick={() => setTab("pavimentos")}>Pavimentos</button>
+              <button className={tab === "armaduras" ? "active" : ""} onClick={() => setTab("armaduras")}>Armaduras</button>
             </nav>
             {models.length === 0 && <p className="muted">Nenhum modelo carregado. Arraste um ou mais arquivos .ifc para a área 3D.</p>}
             {models.map((m) => (
@@ -227,9 +235,11 @@ export function App() {
                   />
                 ) : tab === "classes" ? (
                   <ClassesPanel model={m} onToggle={(g) => toggleCategory(m, g)} onExport={(g) => void exportCategory(m, g)} />
-                ) : (
+                ) : tab === "pavimentos" ? (
                   <StoreysPanel model={m} onPick={(id) => isolateStorey(m, id)} />
-                )}
+                ) : viewerRef.current ? (
+                  <RebarPanel viewer={viewerRef.current} model={m} onStatus={(text) => setStatus({ kind: "ready", text })} />
+                ) : null}
               </section>
             ))}
           </>
@@ -260,6 +270,7 @@ export function App() {
               : undefined
           }
         />
+        {viewerRef.current && <TracePanel viewer={viewerRef.current} model={models.find((x) => x.id === selection?.modelId)} selection={selection} />}
       </aside>
       {showReport && viewerRef.current && <ReportView viewer={viewerRef.current} models={models} onClose={() => setShowReport(false)} />}
     </div>

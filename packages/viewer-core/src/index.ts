@@ -14,3 +14,8 @@ export { parseUnits, buildStoreyTable, aggregateByClass, svgBarChart } from "./r
 export type { ProjectUnits, UnitInfo, StoreyRow, RawStorey, ClassSummary, MeasureTotal, BarDatum, BarChartOptions } from "./reports";
 export { buildReportHtml } from "./report-html";
 export type { ReportInput } from "./report-html";
+export { materialsFrom, disciplineOf, storeyIndex, loadBearingFrom, summarizeTraceability } from "./traceability";
+export type { TraceRecord, TraceSummary, Discipline } from "./traceability";
+export { inferHosts, rebarDesignation, summarizeRebars, massKg } from "./rebar";
+export type { RebarRecord, RebarSummary, RebarGroup, HostConfidence } from "./rebar";
+export { buildTraceabilityHtml, buildRebarHtml, SERIES_DARK, SERIES_LIGHT, OTHER_COLOR } from "./report-trace";
