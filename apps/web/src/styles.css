@@ -19,7 +19,7 @@ html, body, #root { height: 100%; margin: 0; background: var(--bg); color: var(-
   grid-template-areas: "bar bar bar" "left view right";
 }
 .toolbar { grid-area: bar; display: flex; align-items: center; gap: 16px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
-.button { padding: 6px 12px; border-radius: 6px; background: var(--accent); color: #111; font-weight: 600; cursor: pointer; }
+.button { padding: 6px 12px; border: 0; font: inherit; border-radius: 6px; background: var(--accent); color: #111; font-weight: 600; cursor: pointer; }
 .status { flex: 1; color: var(--muted); }
 .status.error { color: #ff6b6b; }
 .status.ready { color: #7bd88f; }
@@ -60,3 +60,22 @@ button.link:hover { color: var(--accent); }
 .classes label { flex: 1; display: flex; gap: 6px; align-items: center; cursor: pointer; }
 .results li { display: flex; flex-direction: column; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
 .results li:hover { background: #262c33; }
+.button.secondary { background: none; border: 1px solid var(--accent); color: var(--accent); }
+.button:disabled { opacity: 0.4; cursor: default; }
+.elev { color: #7fb8f0; }
+.small { font-size: 11px; }
+table.storeys { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+table.storeys th, table.storeys td { padding: 3px 4px; border-bottom: 1px solid var(--line); text-align: left; }
+table.storeys th { color: var(--muted); font-weight: 400; font-size: 11px; }
+table.storeys .num { text-align: right; white-space: nowrap; }
+table.storeys tbody tr { cursor: pointer; }
+table.storeys tbody tr:hover { background: #262c33; }
+.overlay { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; background: rgba(10, 12, 15, 0.92); }
+.report-bar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.report-bar .spacer { flex: 1; }
+.report-bar button { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); background: #262c33; color: var(--text); cursor: pointer; }
+.report-bar button:disabled { opacity: 0.4; cursor: default; }
+.report-bar button.close { border: 0; background: none; font-size: 16px; }
+.report-bar select { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
+.report-frame { flex: 1; border: 0; background: #fff; margin: 12px auto; width: min(980px, 96vw); border-radius: 6px; }
+.report-wait { margin: auto; color: var(--muted); }

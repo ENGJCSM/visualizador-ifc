@@ -3,7 +3,11 @@ import {
   IfcViewer,
   OpfsModelCache,
   categoriesFromTree,
+  descendantIds,
+  findNode,
   type CategoryGroup,
+  type ProjectUnits,
+  type StoreyRow,
   type ElementProperties,
   type LoadedModel,
   type Selection,
@@ -11,6 +15,8 @@ import {
 } from "@vifc/viewer-core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ClassesPanel } from "./ClassesPanel";
+import { ReportView } from "./ReportView";
+import { StoreysPanel } from "./StoreysPanel";
 import { PropertiesPanel } from "./PropertiesPanel";
 import { SearchPanel } from "./SearchPanel";
 import { SpatialTree } from "./SpatialTree";
@@ -18,13 +24,15 @@ import { downloadText } from "./download";
 import { fmtNumber } from "./format";
 
 type Status = { kind: "idle" | "loading" | "ready" | "error"; text: string };
-type Tab = "estrutura" | "classes";
+type Tab = "estrutura" | "classes" | "pavimentos";
 
 export interface ModelState extends LoadedModel {
   tree: SpatialNode[];
   categories: CategoryGroup[];
   visible: boolean;
   hidden: Set<string>;
+  units: ProjectUnits;
+  storeys: StoreyRow[];
 }
 
 const cache = new OpfsModelCache();
@@ -38,6 +46,8 @@ export function App() {
   const [props, setProps] = useState<ElementProperties | null>(null);
   const [tab, setTab] = useState<Tab>("estrutura");
   const [query, setQuery] = useState("");
+  const [showReport, setShowReport] = useState(false);
+  const [selCount, setSelCount] = useState(0);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -49,10 +59,14 @@ export function App() {
       .then(() => {
         if (disposed) return;
         viewerRef.current = viewer;
+        (window as unknown as { vifc: IfcViewer }).vifc = viewer; // diagnóstico
         setStatus({ kind: "idle", text: "Abra um arquivo .ifc para começar." });
       })
       .catch((e: unknown) => setStatus({ kind: "error", text: `Falha ao iniciar: ${String(e)}` }));
-    const off = viewer.onSelect(setSelection);
+    const off = viewer.onSelect((s) => {
+      setSelection(s);
+      setSelCount(viewer.selectionCount);
+    });
     return () => {
       disposed = true;
       off();
@@ -86,7 +100,9 @@ export function App() {
       try {
         const model = await viewer.openIfcFile(file, cache);
         const tree = await viewer.getSpatialTree(model.id);
-        setModels((m) => [...m, { ...model, tree, categories: categoriesFromTree(tree), visible: true, hidden: new Set() }]);
+        const units = await viewer.getUnits(model.id);
+        const storeys = await viewer.getStoreys(model.id, tree, units);
+        setModels((m) => [...m, { ...model, tree, categories: categoriesFromTree(tree), visible: true, hidden: new Set(), units, storeys }]);
         const mb = fmtNumber(file.size / 1024 / 1024, 1);
         const how = model.fromCache ? "do cache local" : "convertido";
         setStatus({ kind: "ready", text: `${file.name}: ${mb} MB, ${how} em ${fmtNumber(model.loadMs / 1000, 1)} s` });
@@ -101,6 +117,16 @@ export function App() {
     if (!v) return;
     void v.select({ modelId, localId });
     void v.focus(modelId, [localId]);
+  };
+
+  const isolateStorey = (m: ModelState, storeyId: number) => {
+    const v = viewerRef.current;
+    const node = findNode(m.tree, storeyId);
+    if (!v || !node) return;
+    const ids = descendantIds(node);
+    void v.isolate(m.id, ids).then(() => v.focus(m.id, ids));
+    const s = m.storeys.find((x) => x.localId === storeyId);
+    setStatus({ kind: "ready", text: `Pavimento isolado: ${s?.name ?? storeyId} (${ids.length} elementos). Use "Mostrar tudo" para voltar.` });
   };
 
   const toggleModel = (m: ModelState) => {
@@ -154,6 +180,9 @@ export function App() {
           />
         </label>
         <span className={`status ${status.kind}`}>{status.text}</span>
+        <button className="button secondary" disabled={models.length === 0} onClick={() => setShowReport(true)}>
+          Relatórios
+        </button>
         <button
           className="link"
           onClick={() => {
@@ -166,7 +195,7 @@ export function App() {
         <button className="link" onClick={() => void cache.clear().then(() => setStatus({ kind: "idle", text: "Cache local limpo." }))}>
           Limpar cache
         </button>
-        <span className="hint">Duplo clique seleciona um elemento</span>
+        <span className="hint">Clique seleciona · Ctrl+clique soma · Esc limpa</span>
       </header>
 
       <aside className="panel left">
@@ -178,6 +207,7 @@ export function App() {
             <nav className="tabs">
               <button className={tab === "estrutura" ? "active" : ""} onClick={() => setTab("estrutura")}>Estrutura</button>
               <button className={tab === "classes" ? "active" : ""} onClick={() => setTab("classes")}>Classes</button>
+              <button className={tab === "pavimentos" ? "active" : ""} onClick={() => setTab("pavimentos")}>Pavimentos</button>
             </nav>
             {models.length === 0 && <p className="muted">Nenhum modelo carregado. Arraste um ou mais arquivos .ifc para a área 3D.</p>}
             {models.map((m) => (
@@ -191,11 +221,14 @@ export function App() {
                 {tab === "estrutura" ? (
                   <SpatialTree
                     roots={m.tree}
+                    storeys={m.storeys}
                     selectedId={selection?.modelId === m.id ? selection.localId : null}
                     onSelect={(localId) => selectAndFocus(m.id, localId)}
                   />
-                ) : (
+                ) : tab === "classes" ? (
                   <ClassesPanel model={m} onToggle={(g) => toggleCategory(m, g)} onExport={(g) => void exportCategory(m, g)} />
+                ) : (
+                  <StoreysPanel model={m} onPick={(id) => isolateStorey(m, id)} />
                 )}
               </section>
             ))}
@@ -214,7 +247,7 @@ export function App() {
       />
 
       <aside className="panel right">
-        <h2>Propriedades</h2>
+        <h2>Propriedades{selCount > 1 ? ` · ${selCount} selecionados` : ""}</h2>
         <PropertiesPanel
           props={props}
           onIsolate={selection ? () => void viewerRef.current?.isolate(selection.modelId, [selection.localId]) : undefined}
@@ -228,6 +261,7 @@ export function App() {
           }
         />
       </aside>
+      {showReport && viewerRef.current && <ReportView viewer={viewerRef.current} models={models} onClose={() => setShowReport(false)} />}
     </div>
   );
 }
