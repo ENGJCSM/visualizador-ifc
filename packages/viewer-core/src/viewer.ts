@@ -3,6 +3,8 @@ import type * as FRAGS from "@thatopen/fragments";
 import * as THREE from "three";
 import { flattenItemData, type ElementProperties } from "./properties";
 import { collectLocalIds, normalizeSpatialTree, type SpatialNode } from "./spatial";
+import { cacheKeyFor, type ModelCache } from "./cache";
+import { buildPropertiesTable, toCsv } from "./table";
 
 export interface ViewerOptions {
   /** URL do worker do Fragments (ex.: `import url from "@thatopen/fragments/worker?url"`). */
@@ -19,8 +21,10 @@ export interface Selection {
 export interface LoadedModel {
   id: string;
   name: string;
-  /** Tempo de conversão IFC → Fragments, em milissegundos. */
+  /** Tempo total de abertura, em milissegundos. */
   loadMs: number;
+  /** true quando o modelo veio do cache local (sem reconversão do IFC). */
+  fromCache: boolean;
 }
 
 const SELECTION_STYLE: FRAGS.MaterialDefinition = {
@@ -28,6 +32,15 @@ const SELECTION_STYLE: FRAGS.MaterialDefinition = {
   renderedFaces: 1 as FRAGS.RenderedFaces, // RenderedFaces.TWO
   opacity: 1,
   transparent: false,
+};
+
+const PROPERTY_QUERY: Partial<FRAGS.ItemsDataConfig> = {
+  attributesDefault: true,
+  relations: {
+    IsDefinedBy: { attributes: true, relations: true },
+    DefinesOcurrence: { attributes: false, relations: false },
+  },
+  relationsDefault: { attributes: false, relations: false },
 };
 
 /**
@@ -73,24 +86,90 @@ export class IfcViewer {
     container.addEventListener("dblclick", (ev) => void this.pickAt(ev));
   }
 
-  /** Converte um IFC em Fragments (no worker) e adiciona à cena. */
-  async loadIfc(bytes: Uint8Array, name: string): Promise<LoadedModel> {
+  /**
+   * Abre um arquivo .ifc. Se houver cache, carrega o .frag já convertido (segundos);
+   * caso contrário converte o IFC e grava o resultado no cache para a próxima vez.
+   */
+  async openIfcFile(file: File, cache?: ModelCache): Promise<LoadedModel> {
     const t0 = performance.now();
-    const model = await this.loader.load(bytes, true, name);
-    await this.fitToModel(model);
-    return { id: model.modelId, name, loadMs: performance.now() - t0 };
+    const name = file.name.replace(/\.ifc$/i, "");
+    const id = this.uniqueId(name);
+    const key = cacheKeyFor(file);
+    const cached = cache ? await cache.get(key) : null;
+    if (cached) {
+      try {
+        await this.loadFragments(cached, id);
+        return { id, name, loadMs: performance.now() - t0, fromCache: true };
+      } catch {
+        /* cache corrompido ou de versão antiga: segue para a conversão */
+      }
+    }
+    await this.loadIfc(new Uint8Array(await file.arrayBuffer()), id);
+    if (cache) void this.exportFragments(id).then((buf) => cache.put(key, buf));
+    return { id, name, loadMs: performance.now() - t0, fromCache: false };
+  }
+
+  /** Converte um IFC em Fragments (no worker) e adiciona à cena. */
+  async loadIfc(bytes: Uint8Array, modelId: string): Promise<void> {
+    const model = await this.loader.load(bytes, true, modelId);
+    await this.fitToBox(model.box);
   }
 
   /** Exporta o modelo já convertido para o formato .frag (cache de reabertura rápida). */
   async exportFragments(modelId: string): Promise<ArrayBuffer> {
-    const model = this.requireModel(modelId);
-    return model.getBuffer(false);
+    return this.requireModel(modelId).getBuffer(false);
   }
 
   /** Carrega um .frag previamente exportado. */
   async loadFragments(buffer: ArrayBuffer, modelId: string): Promise<void> {
     const model = await this.fragments.core.load(buffer, { modelId });
-    await this.fitToModel(model);
+    await this.fitToBox(model.box);
+  }
+
+  async setModelVisible(modelId: string, visible: boolean): Promise<void> {
+    await this.requireModel(modelId).setVisible(undefined, visible);
+    await this.fragments.core.update(true);
+  }
+
+  async setItemsVisible(modelId: string, localIds: number[], visible: boolean): Promise<void> {
+    await this.requireModel(modelId).setVisible(localIds, visible);
+    await this.fragments.core.update(true);
+  }
+
+  /** Mostra apenas os elementos indicados (útil quando outros elementos os escondem). */
+  async isolate(modelId: string, localIds: number[]): Promise<void> {
+    await this.components.get(OBC.Hider).isolate({ [modelId]: new Set(localIds) });
+    await this.fragments.core.update(true);
+  }
+
+  /** Torna todos os elementos de todos os modelos visíveis novamente. */
+  async showAll(): Promise<void> {
+    await this.components.get(OBC.Hider).set(true);
+    await this.fragments.core.update(true);
+  }
+
+  async removeModel(modelId: string): Promise<void> {
+    if (this.selection?.modelId === modelId) await this.select(null);
+    await this.fragments.core.disposeModel(modelId);
+    await this.fragments.core.update(true);
+  }
+
+  /** Enquadra a câmera nos elementos indicados. */
+  async focus(modelId: string, localIds: number[]): Promise<void> {
+    if (localIds.length === 0) return;
+    await this.fitToBox(await this.requireModel(modelId).getMergedBox(localIds));
+  }
+
+  /** Propriedades de vários elementos como CSV (Excel em português), em lotes para não travar. */
+  async exportPropertiesCsv(modelId: string, localIds: number[], onProgress?: (done: number) => void): Promise<string> {
+    const elements: ElementProperties[] = [];
+    const BATCH = 500;
+    for (let i = 0; i < localIds.length; i += BATCH) {
+      const data = await this.requireModel(modelId).getItemsData(localIds.slice(i, i + BATCH), PROPERTY_QUERY);
+      for (const d of data) elements.push(flattenItemData(d as Record<string, unknown>));
+      onProgress?.(Math.min(i + BATCH, localIds.length));
+    }
+    return toCsv(buildPropertiesTable(elements));
   }
 
   /** Árvore Projeto → Terreno → Edifício → Pavimento → Elementos, com nomes. */
@@ -116,14 +195,7 @@ export class IfcViewer {
   }
 
   async getProperties(modelId: string, localId: number): Promise<ElementProperties> {
-    const [data] = await this.requireModel(modelId).getItemsData([localId], {
-      attributesDefault: true,
-      relations: {
-        IsDefinedBy: { attributes: true, relations: true },
-        DefinesOcurrence: { attributes: false, relations: false },
-      },
-      relationsDefault: { attributes: false, relations: false },
-    });
+    const [data] = await this.requireModel(modelId).getItemsData([localId], PROPERTY_QUERY);
     return flattenItemData((data ?? {}) as Record<string, unknown>);
   }
 
@@ -159,11 +231,18 @@ export class IfcViewer {
     await this.select(hit ? { modelId: hit.fragments.modelId, localId: hit.localId } : null);
   }
 
-  private async fitToModel(model: FRAGS.FragmentsModel): Promise<void> {
-    const box = model.box;
+  private async fitToBox(box: THREE.Box3): Promise<void> {
     if (!this.world || box.isEmpty()) return;
     const sphere = box.getBoundingSphere(new THREE.Sphere());
+    // Margem para mostrar o elemento com contexto ao redor (mínimo de 3 m).
+    sphere.radius = Math.max(sphere.radius * 1.5, 3);
     await this.world.camera.controls.fitToSphere(sphere, true);
+  }
+
+  private uniqueId(base: string): string {
+    let id = base;
+    for (let i = 2; this.fragments.list.has(id); i++) id = `${base} (${i})`;
+    return id;
   }
 
   private requireModel(modelId: string): FRAGS.FragmentsModel {

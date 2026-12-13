@@ -1,7 +1,11 @@
 export { IfcViewer } from "./viewer";
 export type { ViewerOptions, Selection, LoadedModel } from "./viewer";
-export { normalizeSpatialTree, collectLocalIds } from "./spatial";
-export type { SpatialNode, RawSpatialItem } from "./spatial";
+export { normalizeSpatialTree, collectLocalIds, categoriesFromTree, searchTree } from "./spatial";
+export type { SpatialNode, RawSpatialItem, CategoryGroup } from "./spatial";
+export { OpfsModelCache, cacheKeyFor, CACHE_FORMAT } from "./cache";
+export type { ModelCache, FileIdentity } from "./cache";
+export { buildPropertiesTable, toCsv } from "./table";
+export type { Table } from "./table";
 export { flattenItemData } from "./properties";
 export type { ElementProperties, PropertyGroup, PropertyRow } from "./properties";
 export { boxesOverlap, findCandidatePairs } from "./clash/broadphase";

@@ -42,3 +42,21 @@ h3 { font-size: 13px; margin: 8px 0 4px; }
 .props th { text-align: left; font-weight: 400; color: var(--muted); padding: 2px 8px 2px 0; vertical-align: top; width: 45%; word-break: break-word; }
 .props td { padding: 2px 0; word-break: break-word; }
 .element-title { margin: 0 0 8px; }
+.search { width: 100%; padding: 6px 8px; margin: 2px 0 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+.tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+.tabs button { flex: 1; padding: 5px; border: 1px solid var(--line); border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+.tabs button.active { color: var(--text); border-color: var(--accent); }
+.model { margin-bottom: 10px; }
+.model.off { opacity: 0.5; }
+.model-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.model-head strong { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: #23402a; color: #7bd88f; }
+button.link { background: none; border: 0; color: var(--muted); cursor: pointer; padding: 2px 4px; }
+button.link:hover { color: var(--accent); }
+.actions { display: flex; gap: 8px; margin-bottom: 8px; }
+.actions button.link { padding-left: 0; }
+.classes, .results { list-style: none; margin: 0; padding: 0; }
+.classes li { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.classes label { flex: 1; display: flex; gap: 6px; align-items: center; cursor: pointer; }
+.results li { display: flex; flex-direction: column; padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+.results li:hover { background: #262c33; }
